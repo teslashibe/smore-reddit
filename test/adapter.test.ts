@@ -709,6 +709,62 @@ for (const stage of ["context", "refresh", "save"]) {
   })
 }
 
+function legacyReply(ancestor: string, ...chain: (typeof first)[]): Item {
+  const c = chain.at(-1)!
+  const messages = chain.map(row => ({ from: row.author_untrusted, body: row.body_untrusted }))
+  return {
+    id: c.comment_fullname, timestamp: 1, title: `Reply to u/${c.author_untrusted} in r/${subreddit}`,
+    context: [tracked.title, ...messages.map(m => `u/${m.from}:\n${m.body}`)].join("\n\n"),
+    state: "pending", body: "My own words", suggestion: { id: batchId, type: "reply", platform: "reddit", after: 1 },
+    fields: { ...target, action: "reply", postFullname, author: c.author_untrusted, parentFullname: c.parent_fullname,
+      thread: JSON.stringify(messages), ancestor },
+  }
+}
+
+test("a sender's comment still links its cached descendants to a removed parent before filtering", async () => {
+  const { api, requests } = tracking([mine, { ...first, body_untrusted: "[removed]" }])
+  const store = await ledger()
+  let queue = [legacyReply(mine.comment_fullname, last)]
+  const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+  assert.deepEqual(await channel.discover(api, { settings, sources: [] }), [])
+  assert.ok(queue[0].fields.partialThread && !queue[0].suggestion)
+  queue = await store.read("queue", [])
+  await channel.restore()
+  assert.ok(!queue[0].suggestion && !locked(queue[0]))
+  assert.equal(queue[0].body, "My own words")
+  assert.equal(requests("smore_get_draft").length, 0)
+})
+
+test("two older threads can identify a removed grandparent without a standalone parent row", async () => {
+  const sibling = comment("t1_also", "Sky", "How late?", mine.comment_fullname)
+  const gone = { ...first, body_untrusted: "[deleted]", author_untrusted: "[deleted]" }
+  const queue = [legacyReply(postFullname, gone, mine, last), legacyReply(first.comment_fullname, mine, sibling),
+    legacyReply(postFullname, first)]
+  const channel = adapter({ queue: () => queue })
+  await channel.restore()
+  assert.ok(queue[2].fields.removed && locked(queue[2]))
+  assert.ok(queue.slice(0, 2).every(item => item.fields.partialThread && !locked(item)))
+  assert.ok(queue.every(item => !item.suggestion && item.body === "My own words"))
+  assert.ok(!JSON.stringify(queue).includes(first.body_untrusted))
+})
+
+test("an unresolved older thread on a separate branch keeps its context and suggestion after reload", async () => {
+  const other = comment("t1_other", "Alex", "A different question")
+  const unknown = comment("t1_earlier", "Sam", "Another response", other.comment_fullname)
+  const branch = legacyReply(other.comment_fullname, unknown, { ...mine, parent_fullname: unknown.comment_fullname }, last)
+  const saved = structuredClone(branch)
+  const store = await ledger()
+  const { api } = tracking([{ ...first, body_untrusted: "[removed]" }])
+  let queue: Item[] = [{ ...post(), id: postFullname, fields: { ...target, action: "track", postFullname } },
+    legacyReply(postFullname, other), branch]
+  const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+  await channel.discover(api, { settings, sources: [] })
+  queue = await store.read("queue", [])
+  await channel.restore()
+  assert.equal(queue[0].fields.removedComments, first.comment_fullname)
+  assert.deepEqual(queue[2], saved)
+})
+
 test("removal scrubs the third-party preview while retaining an existing delivery lock and receipt binding", async () => {
   const { api, answers, requests } = tracking([first])
   let queue: Item[] = []
