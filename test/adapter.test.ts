@@ -765,6 +765,240 @@ test("an unresolved older thread on a separate branch keeps its context and sugg
   assert.deepEqual(queue[2], saved)
 })
 
+function trackedRow(): Item {
+  return { ...post(), id: postFullname, fields: { ...target, action: "track", postFullname } }
+}
+
+for (const marker of ["[removed]", "[deleted]"]) {
+  const gone = { ...first, body_untrusted: marker, author_untrusted: "[deleted]" }
+
+  test(`an unidentified ${marker} above a shared parent clears both older conversations`, async () => {
+    const sibling = comment("t1_also", "Sky", "How late?", mine.comment_fullname)
+    const second = comment("t1_else", "Kim", "Where?")
+    const separate = legacyReply(postFullname, second)
+    const store = await ledger()
+    const { api, answers, requests } = tracking([mine, first])
+    let queue = [trackedRow(), legacyReply(postFullname, first, mine, last), legacyReply(postFullname, gone, mine, sibling), separate]
+    if (marker === "[deleted]") queue.reverse()
+    const row = (id: string) => queue.find(r => r.id === id)!
+    const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+    await store.write("queue", queue)
+    for (let i = 0; i < 2; i++) {
+      queue = await store.read("queue", [])
+      await channel.restore()
+      assert.equal(row(postFullname).fields.removedComments, undefined)
+      assert.ok(!JSON.stringify(queue).includes(first.body_untrusted))
+      assert.ok(!JSON.stringify(queue).includes(first.author_untrusted))
+      assert.deepEqual(row(second.comment_fullname), separate)
+      for (const c of [last, sibling]) {
+        const reply = row(c.comment_fullname)
+        assert.ok(reply.fields.partialThread && !reply.suggestion && !locked(reply))
+        assert.equal(reply.body, "My own words")
+        await assert.rejects(() => channel.draft(api, reply, []), /incomplete/)
+      }
+    }
+    await channel.discover(api, { settings, sources: [] })
+    assert.equal(row(postFullname).fields.removedComments, first.comment_fullname)
+    answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [first] }
+    assert.deepEqual(await channel.discover(api, { settings, sources: [] }), [])
+    assert.equal(requests("smore_get_draft").length, 0)
+    assert.equal(requests("smore_draft_reddit_reply").length, 0)
+    assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  })
+
+  test(`overlapping older conversations identify ${marker} above two sender comments`, async () => {
+    const early = comment("t1_early", sender, "Welcome", first.comment_fullname)
+    const middle = { ...mine, parent_fullname: early.comment_fullname }
+    const sibling = comment("t1_also", "Sky", "How late?", mine.comment_fullname)
+    const store = await ledger()
+    let queue = [trackedRow(), legacyReply(postFullname, first), legacyReply(postFullname, gone, early, middle, last),
+      legacyReply(first.comment_fullname, early, middle, sibling)]
+    if (marker === "[deleted]") queue.reverse()
+    const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+    await store.write("queue", queue)
+    for (let i = 0; i < 2; i++) {
+      queue = await store.read("queue", [])
+      await channel.restore()
+      assert.ok(!JSON.stringify(queue).includes(first.body_untrusted))
+      assert.ok(queue.find(item => item.id === first.comment_fullname)!.fields.removed)
+      for (const c of [last, sibling]) {
+        const reply = queue.find(item => item.id === c.comment_fullname)!
+        assert.ok(reply.fields.partialThread && !reply.suggestion && !locked(reply))
+        assert.equal(reply.body, "My own words")
+      }
+    }
+  })
+
+  for (const senderOnly of [true, false]) test(`a clean refresh preserves parent links for ${marker}, sender alone: ${senderOnly}`, async () => {
+    const store = await ledger()
+    const { api, answers, requests } = tracking(senderOnly ? [mine] : [first, mine, last])
+    let queue = [trackedRow(), legacyReply(mine.comment_fullname, last)]
+    const original = structuredClone(queue[1])
+    const save = () => store.write("queue", queue)
+    const channel = adapter({ queue: () => queue, linked: save, redacted: save })
+    const lists = { settings, sources: [] }
+    assert.deepEqual(await channel.discover(api, lists), [])
+    assert.deepEqual(queue[1], original)
+    assert.ok(!JSON.stringify(queue).includes(first.body_untrusted))
+    queue = await store.read("queue", [])
+    await channel.restore()
+    assert.deepEqual(queue[1], original)
+    answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [gone] }
+    assert.deepEqual(await channel.discover(api, lists), [])
+    queue = await store.read("queue", [])
+    await channel.restore()
+    assert.ok(queue[1].fields.partialThread && !queue[1].suggestion && !locked(queue[1]))
+    assert.equal(queue[1].body, original.body)
+    assert.equal(requests("smore_get_draft").length, 0)
+  })
+
+  for (const includeSender of [true, false]) test(`a ${marker} sibling cannot occupy a missing root, sender present: ${includeSender}`, async () => {
+    const sibling = comment("t1_sibling", "Kim", marker, first.comment_fullname)
+    const { api } = tracking(includeSender ? [first, mine, sibling] : [first, sibling])
+    const original = legacyReply(postFullname, first, mine, last)
+    const store = await ledger()
+    let queue = [trackedRow(), structuredClone(original)]
+    const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+    await channel.discover(api, { settings, sources: [] })
+    for (let i = 0; i < 2; i++) {
+      queue = await store.read("queue", [])
+      await channel.restore()
+      assert.deepEqual(queue[1], original)
+      assert.equal(queue[0].fields.removedComments, sibling.comment_fullname)
+    }
+  })
+
+  test(`a live ${marker} ancestor keeps its parent link and leaves independent older replies intact`, async () => {
+    const other = comment("t1_other", "Alex", "A different question")
+    const root = comment("t1_earlier", "Sam", "Another response", other.comment_fullname)
+    const senderParent = comment("t1_sender", sender, "Welcome", root.comment_fullname)
+    const child = comment("t1_child", "Alex", "Is it far?", senderParent.comment_fullname)
+    const original = legacyReply(other.comment_fullname, root, senderParent, child)
+    const store = await ledger()
+    const { api, answers, requests } = tracking([])
+    let queue = [trackedRow(), legacyReply(mine.comment_fullname, last), structuredClone(original)]
+    const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+    answers.smore_get_reddit_posting_context = (args: Args) => replyContext(args.parent_comment_fullname === mine.comment_fullname ? mine : gone)
+    await assert.rejects(() => channel.draft(api, queue[1], []), /removed or deleted/)
+    for (let i = 0; i < 2; i++) {
+      queue = await store.read("queue", [])
+      await channel.restore()
+      assert.equal(queue[0].fields.removedComments, first.comment_fullname)
+      assert.ok(queue[1].fields.partialThread && !queue[1].suggestion && !locked(queue[1]))
+      assert.deepEqual(queue[2], original)
+    }
+    assert.equal(requests("smore_draft_reddit_reply").length, 0)
+    assert.equal(requests("smore_get_draft").length, 0)
+  })
+
+  for (const origin of ["older sibling", "shorter lookup", "new link"]) {
+    test(`a second ${marker} reaches partial replies after reload: ${origin}`, async () => {
+      const root = comment("t1_root", "Jordan", "Earlier question")
+      const middle = { ...first, parent_fullname: root.comment_fullname }
+      const sibling = comment("t1_sibling", "Kim", "Where?", mine.comment_fullname)
+      const removed = (c: typeof first) => ({ ...c, author_untrusted: "[deleted]", body_untrusted: marker })
+      const store = await ledger()
+      const { api, answers, requests } = tracking([])
+      let queue = [trackedRow(), legacyReply(mine.comment_fullname, last)]
+      const save = () => store.write("queue", queue)
+      const channel = adapter({ queue: () => queue, linked: save, async redacted(affected) {
+        approvals.cancel(affected)
+        await save()
+      } })
+      const refresh = (...comments: (typeof first)[]) => {
+        answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments }
+        return channel.discover(api, { settings, sources: [] })
+      }
+      const approvals = replyApprovals(channel, async () => {
+        await save()
+        await refresh(origin === "new link" ? middle : removed(root))
+      })
+      if (origin === "older sibling") {
+        queue.push(legacyReply(root.comment_fullname, removed(middle), mine, sibling))
+        await channel.restore()
+      } else if (origin === "shorter lookup") {
+        const reply = queue[1]
+        delete reply.suggestion
+        answers.smore_get_reddit_posting_context = (args: Args) => replyContext([mine, middle, root].find(c =>
+          c.comment_fullname === args.parent_comment_fullname)!)
+        answers.smore_draft_reddit_reply = { draft_id: batchId, platform: "reddit", type: "reply", state: "queued" }
+        await channel.draft(api, reply, [])
+        answers.smore_get_reddit_posting_context = replyContext(removed(mine))
+        await assert.rejects(() => channel.draft(api, reply, []), /removed or deleted/)
+      } else await refresh(removed(mine), removed(root))
+      queue = await store.read("queue", [])
+      await channel.restore()
+      const reply = queue[1]
+      assert.ok(reply.fields.partialThread && !locked(reply))
+      answers.smore_get_reddit_posting_context = replyContext(last)
+      const guard = Guard(api, approvals.adapter, approvals.save, () => true)
+      await guard.send(reply, settings, async () => { approvals.confirmed(reply); return true }).finally(approvals.finish)
+      assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+      assert.ok(reply.fields.removedAncestors.split(",").includes(root.comment_fullname))
+      assert.equal(reply.body, "My own words")
+      assert.ok(!locked(reply))
+    })
+  }
+
+  for (const changed of ["confirming", "parent", "repeat", "unrelated", "dispatched"]) {
+    test(`a second ${marker} during approval of a partial thread: ${changed}`, async () => {
+      const { api, answers, requests } = tracking()
+      const lists = { settings, sources: [] }
+      const store = await ledger()
+      let queue = [trackedRow()]
+      const save = () => store.write("queue", queue)
+      const channel = adapter({ queue: () => queue, async redacted(affected) {
+        approvals.cancel(affected)
+        await save()
+      } })
+      const refresh = (c: typeof first) => {
+        answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [{ ...c, body_untrusted: marker }] }
+        return channel.discover(api, lists)
+      }
+      let writes = 0
+      const approvals = replyApprovals(channel, async () => {
+        const writing = save()
+        if (++writes === 1 && changed !== "confirming" && changed !== "dispatched") {
+          await refresh(changed === "parent" ? mine : changed === "repeat" ? first : comment("t1_other", "Kim", "Where?"))
+        }
+        await writing
+      })
+      queue = merge(queue, await channel.discover(api, lists))
+      await refresh(first)
+      const reply = () => queue.find(r => r.id === last.comment_fullname)!
+      const item = reply()
+      assert.ok(item.fields.partialThread && !locked(item))
+      item.body = "My exact draft"
+      await save()
+      answers.smore_get_reddit_posting_context = replyContext(last)
+      answers.smore_submit_reddit_outreach = async () => {
+        if (changed === "dispatched") await refresh(mine)
+        throw new Error("Unconfirmed delivery")
+      }
+      const guard = Guard(api, approvals.adapter, approvals.save, () => true)
+      await guard.send(item, settings, async () => {
+        approvals.confirmed(item)
+        if (changed === "confirming") await refresh(mine)
+        return true
+      }).finally(approvals.finish)
+      const cancelled = changed === "parent" || changed === "confirming"
+      for (let i = 0; i < 2; i++) {
+        queue = await store.read("queue", [])
+        await channel.restore()
+        assert.equal(reply().body, "My exact draft")
+        assert.equal(reply().state, cancelled ? "pending" : "checking")
+        assert.equal(locked(reply()), !cancelled)
+        assert.equal(reply().receiptId, undefined)
+      }
+      let reviews = 0
+      await guard.send(reply(), settings, async () => { reviews++; return false })
+      assert.equal(reviews, cancelled ? 1 : 0)
+      assert.equal(requests("smore_submit_reddit_outreach").length, cancelled ? 0 : 1)
+      assert.equal(learn([], reply(), settings), false)
+    })
+  }
+}
+
 for (const stage of ["first save", "dispatch", "second save", "confirmed delivery", "unrelated branch"]) {
   for (const target of ["child", "parent"]) {
     const marker = target === "parent" ? "[removed]" : "[deleted]"
