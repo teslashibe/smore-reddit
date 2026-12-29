@@ -464,13 +464,15 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
   }
 
   async function replySuggestion(item: Item) {
+    if (item !== selected || locked(item) || item.fields.partialThread) return
     const before = item.body
+    const same = () => open() && item === selected && !locked(item) && !item.fields.partialThread && item.body === before
     if (!item.suggestion && !item.fields.draftKey) {
       item.fields.draftKey = `reply:${ctx.GetService("System").RandomId()}`
       await save()
     }
+    if (!same()) return
     const draft = await suggest(api, adapter, item, examples(samples, lists.settings))
-    const same = () => open() && item === selected && !locked(item) && item.body === before
     if (!same()) return
     delete item.fields.draftKey
     item.suggestion = draft.pending
@@ -513,7 +515,7 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
   function delivery(item: Item, { note, button, card, title }: Controls) {
     return card(title(item.state === "checking" ? "Checking delivery" : item.state),
       item.detail ? note(item.detail) : null,
-      item.approval ? note(item.approval.preview) : note(item.body),
+      note(item.approval?.preview || item.body),
       item.receiptId ? note(`Receipt: ${item.receiptId}`) : null,
       item.state === "checking" ? note("Delivery is uncertain. This draft is locked to prevent another send.") : null,
       item.receiptId && ["checking", "queued", "submitted"].includes(item.state) ?
@@ -528,7 +530,8 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
         field(body, "Your reply", "Write or dictate a reply…", true),
         item.detail ? note(item.detail) : null,
         row(ui.button({ text: voice.recording ? "Stop dictation" : "Dictate", disabled: busy, onPress: dictate }),
-          button(item.suggestion ? "Check suggestion" : "Draft with Ember", () => replySuggestion(item)),
+          item.fields.partialThread ? note("An earlier comment is unavailable. You can still write your reply.") :
+            button(item.suggestion ? "Check suggestion" : "Draft with Ember", () => replySuggestion(item)),
           button("Skip", async () => { skip(item); await save(); selected = undefined })),
         button("Review reply", () => send(item), true, !item.body.trim()),
       ]))
@@ -576,6 +579,12 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
         if (voice.recording) voice.cancel()
       }
     },
+    async redacted(affected) {
+      if (!active()) return
+      if (selected && affected.includes(selected)) close()
+      redraw()
+      await save()
+    },
     reviewed: workflow.reviewed,
   })
   const replies = () => items.filter(item => item.fields.action === "reply")
@@ -607,6 +616,7 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
       items = await store.read("queue", [])
       if (items.some(i => i.fields.connectionId !== account.connectionId || i.fields.sender !== account.sender ||
         !["track", "post", "reply"].includes(i.fields.action) || !Number.isFinite(new Date(i.timestamp).getTime()))) throw new Error()
+      await adapter.restore()
       samples = await store.read("voice", [])
       const sent = new Map(replies().filter(i => i.state === "sent" && i.approval && i.receiptId)
         .map(i => [i.approval!.key, i.body]))

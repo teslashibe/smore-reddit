@@ -34,6 +34,7 @@ export interface RedditHooks {
   metrics(result: PostMetrics): void
   posted(item: Item, postFullname: string): void
   answered?(postFullname: string, parent: string): void
+  redacted?(affected: readonly Item[]): Promise<void>
   reviewed?(item: Item, live: LiveRules): void
 }
 
@@ -48,6 +49,7 @@ interface Connection {
 
 const postId = /^t3_[a-z0-9]{1,16}$/
 const commentId = /^t1_[a-z0-9]{1,32}$/
+const removedBody = (body?: string) => /^\[(removed|deleted)\]$/i.test(body?.trim() ?? "")
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
 const handle = (name: string) => name.replace(/^\/?u\//i, "")
 const value = (n?: number | null) => typeof n === "number" && Number.isFinite(n) ? n : null
@@ -140,6 +142,14 @@ export interface LiveRules {
 
 export class ReviewError extends Error {}
 
+class RemovedComment extends ReviewError {
+  id: string
+  constructor(id: string) {
+    super("This comment was removed or deleted.")
+    this.id = id
+  }
+}
+
 export function trackedPosts(items: readonly Item[]): TrackedPost[] {
   return items.filter(i => i.fields.action === "track" ||
     (i.fields.action === "post" && i.state === "sent" && i.fields.postFullname)).map(item => ({
@@ -180,8 +190,13 @@ async function postingContext(api: Contract, item: Item, parent = item.id) {
   if (action === "reply") {
     const thread = ctx.thread
     if (!thread || thread.post.fullname !== postFullname || thread.parent.fullname !== parent ||
-        [thread.post, thread.parent].some(t => t.post_fullname !== postFullname || !same(t.subreddit, subreddit) ||
-          t.locked || t.archived || t.removed)) throw new ReviewError("This thread is unavailable for replies.")
+        [thread.post, thread.parent].some(t => t.post_fullname !== postFullname || !same(t.subreddit, subreddit))) {
+      throw new ReviewError("This thread is unavailable for replies.")
+    }
+    if (thread.parent.removed || removedBody(thread.parent.body)) throw new RemovedComment(parent)
+    if (thread.post.removed || removedBody(thread.post.body) || [thread.post, thread.parent].some(t => t.locked || t.archived)) {
+      throw new ReviewError("This thread is unavailable for replies.")
+    }
   }
   return ctx
 }
@@ -404,16 +419,83 @@ interface Comment {
   permalink: string
 }
 
-interface Message { from: string; body: string }
+interface Message { id?: string; from: string; body: string }
 
-function incoming(post: TrackedPost, comments: Comment[], known: Set<string>, hooks: RedditHooks) {
+function contextText(post: TrackedPost, chain: Message[]) {
+  return [post.title || post.postFullname, ...chain.map(m => `u/${m.from}:\n${m.body}`)].join("\n\n")
+}
+
+function savedRemovals(post: TrackedPost, queue: readonly Item[]) {
+  const rows = queue.filter(i => i.fields.postFullname === post.postFullname && i.fields.connectionId === post.connectionId)
+  const source = rows.find(i => i.fields.action !== "reply")
+  const removed = new Set((source?.fields.removedComments ?? "").split(",").filter(id => commentId.test(id)))
+  const replies = rows.filter(i => i.fields.action === "reply")
+  for (const item of replies) if (item.fields.removed) removed.add(item.id)
+  return { removed, source, replies }
+}
+
+async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], restore = false) {
+  const { removed, source, replies } = savedRemovals(post, hooks.queue())
+  for (const id of ids) removed.add(id)
+  if (!removed.size && !restore) return removed
+  const chains = new Map<Item, Message[]>()
+  for (const item of replies) {
+    const chain: Message[] = JSON.parse(item.fields.thread || "[]")
+    if (chain.length) chain[chain.length - 1].id = item.id
+    if (chain.length > 1) chain[chain.length - 2].id = item.fields.parentFullname
+    for (const m of chain) if (m.id && removedBody(m.body)) removed.add(m.id)
+    chains.set(item, chain)
+  }
+  const affected: Item[] = []
+  for (const [item, chain] of chains) {
+    const f = item.fields
+    const target = removed.has(item.id)
+    if (target ? f.removed : f.partialThread) continue
+    if (!target && !removed.has(f.ancestor) && !removed.has(f.parentFullname) &&
+        !chain.some(m => removedBody(m.body) || (m.id ? removed.has(m.id) : removed.size > 0))) continue
+    affected.push(item)
+    delete item.suggestion
+    delete f.draftKey
+    if (!item.approval) delete item.detail
+    if (target) {
+      const verified = approvedKey(item)
+      f.removed = "true"
+      f.learn = "false"
+      delete f.author
+      delete f.permalink
+      f.thread = "[]"
+      item.title = `Unavailable comment in r/${f.subreddit}`
+      item.context = "This comment was removed or deleted."
+      if (item.state === "pending") item.state = "skipped"
+      if (item.approval) item.approval.preview = verified ? preview(item) : ""
+    } else {
+      const current = chain.slice(-1)
+      f.partialThread = "true"
+      f.thread = JSON.stringify(current)
+      item.context = contextText(post, current)
+    }
+  }
+  const saved = [...removed].sort().join(",")
+  const changed = source && saved && source.fields.removedComments !== saved
+  if (changed) source.fields.removedComments = saved
+  if (affected.length || changed) await hooks.redacted?.(affected)
+  return removed
+}
+
+async function incoming(post: TrackedPost, comments: Comment[], known: Set<string>, hooks: RedditHooks) {
   const { postFullname, subreddit, sender, connectionId } = post
   const page = new Map<string, Comment>()
   const replied = new Set<string>()
+  const markers: string[] = []
   for (const c of comments) {
     if (c.post_fullname !== postFullname || !same(c.subreddit, subreddit) || !commentId.test(c.comment_fullname) ||
         !(c.parent_fullname === postFullname || commentId.test(c.parent_fullname))) continue
-    page.set(c.comment_fullname, c)
+    if (removedBody(c.body_untrusted)) markers.push(c.comment_fullname)
+    else page.set(c.comment_fullname, c)
+  }
+  const removed = await redact(post, hooks, markers)
+  for (const id of removed) page.delete(id)
+  for (const c of page.values()) {
     if (same(handle(c.author_untrusted), sender)) {
       replied.add(c.parent_fullname)
       if (commentId.test(c.parent_fullname)) hooks.answered?.(postFullname, c.parent_fullname)
@@ -430,15 +512,17 @@ function incoming(post: TrackedPost, comments: Comment[], known: Set<string>, ho
     while (page.has(ancestor) && !seen.has(ancestor)) {
       seen.add(ancestor)
       const current = page.get(ancestor)!
-      chain.unshift({ from: handle(current.author_untrusted), body: current.body_untrusted })
+      chain.unshift({ id: ancestor, from: handle(current.author_untrusted), body: current.body_untrusted })
       ancestor = current.parent_fullname
     }
     if (seen.has(ancestor)) continue
+    if (removed.has(ancestor)) chain.splice(0, chain.length - 1)
     rows.push({
       id, timestamp, title: `Reply to u/${author} in r/${subreddit}`,
-      context: [post.title || postFullname, ...chain.map(m => `u/${m.from}:\n${m.body}`)].join("\n\n"),
+      context: contextText(post, chain),
       fields: { connectionId, sender, subreddit, postFullname, action: "reply", author, parentFullname: c.parent_fullname,
-        thread: JSON.stringify(chain), ancestor, score: String(c.score), permalink: c.permalink },
+        thread: JSON.stringify(chain), ancestor, score: String(c.score), permalink: c.permalink,
+        ...(removed.has(ancestor) && { partialThread: "true" }) },
     })
     known.add(id)
   }
@@ -472,15 +556,17 @@ async function discover(api: Contract, lists: Lists, hooks: RedditHooks) {
       const query = { post_fullname: post.postFullname }
       const state = batch?.posts.find(s => s.fullname === post.postFullname && same(s.subreddit, post.subreddit))
       if (state?.row_status === "send_unknown") continue
-      const [metrics, insights, page] = await Promise.all([
+      const [metrics, insights, comments] = await Promise.all([
         optionalHistory(api.call<History>("smore_get_reddit_post_metrics", query)),
         optionalHistory(api.call<History>("smore_get_reddit_post_insights", query), true),
         optionalHistory(api.call<{ post_fullname: string; comments: Comment[] }>("smore_get_reddit_post_comments",
-          { ...query, sort: "new", depth: 6, limit: lists.settings.maxItemsPerTick })),
+          { ...query, sort: "new", depth: 6, limit: lists.settings.maxItemsPerTick }).then(page =>
+            page?.post_fullname === post.postFullname && Array.isArray(page.comments) ?
+              incoming(post, page.comments, known, hooks) : undefined)),
       ])
       const current = measure(post, state, metrics, insights)
-      if (page?.post_fullname === post.postFullname && Array.isArray(page.comments)) {
-        items.push(...incoming(post, page.comments, known, hooks))
+      if (comments) {
+        items.push(...comments)
       } else {
         current.summary += "\nComments unavailable. Check again to refresh this thread."
       }
@@ -490,37 +576,50 @@ async function discover(api: Contract, lists: Lists, hooks: RedditHooks) {
   return items.sort((a, b) => b.timestamp - a.timestamp)
 }
 
-async function replyThread(api: Contract, item: Item, posts: readonly TrackedPost[]) {
+async function replyThread(api: Contract, item: Item, hooks: RedditHooks) {
   const { connectionId, postFullname, sender, subreddit, ancestor, thread } = item.fields
   if (item.fields.action !== "reply" || item.state !== "pending" || item.approval || !commentId.test(item.id)) {
     throw new ReviewError("Select an unanswered comment to request a draft.")
   }
-  const post = posts.find(p => p.postFullname === postFullname && p.connectionId === connectionId &&
+  const post = hooks.tracked().find(p => p.postFullname === postFullname && p.connectionId === connectionId &&
     same(p.subreddit, subreddit) && same(p.sender, sender))
   if (!post) throw new ReviewError("Track the original post to request a draft.")
+  if (item.fields.removed || item.fields.partialThread) throw new ReviewError("The comment thread is incomplete.")
   const comments: Message[] = JSON.parse(thread)
+  for (const message of comments) if (message.id && removedBody(message.body)) throw new RemovedComment(message.id)
   const seen = new Set([item.id])
   let next = ancestor
   let original: Thing | undefined
   while (next !== postFullname) {
     if (!commentId.test(next) || seen.has(next) || comments.length >= 9) throw new ReviewError("The comment thread is incomplete.")
+    if (savedRemovals(post, hooks.queue()).removed.has(next)) throw new RemovedComment(next)
     seen.add(next)
-    const { post, parent } = (await postingContext(api, item, next)).thread!
-    original = post
-    comments.unshift({ from: parent.author, body: parent.body ?? "" })
+    const { post: livePost, parent } = (await postingContext(api, item, next)).thread!
+    original = livePost
+    comments.unshift({ id: next, from: parent.author, body: parent.body ?? "" })
     next = parent.parent_fullname ?? ""
   }
   if (!original && !post.title && !post.body) original = (await postingContext(api, item)).thread!.post
   const title = original?.title ?? post.title, body = original?.body ?? post.body
-  if ((!title && !body) || !comments.length || comments.length > 9 || comments.some(m => !m.from || !m.body.trim())) {
+  const removed = savedRemovals(post, hooks.queue()).removed
+  if ((!title && !body) || removedBody(body) || !comments.length || comments.length > 9 ||
+      comments.some(m => !m.from || !m.body.trim() || removedBody(m.body) || (m.id && removed.has(m.id)))) {
     throw new ReviewError("The comment thread is incomplete.")
   }
   return [{ from: original?.author || sender, ...(title && { title }), ...(body && { body: [...body].slice(0, 10000).join("") }) },
     ...comments.map(({ from, body }) => ({ from, body }))]
 }
 
-export function redditAdapter(hooks: RedditHooks): Adapter {
+export function redditAdapter(hooks: RedditHooks): Adapter & { restore(): Promise<void> } {
+  async function remember(item: Item, error: unknown) {
+    if (!(error instanceof RemovedComment)) return
+    const post = hooks.tracked().find(p => p.postFullname === item.fields.postFullname && p.connectionId === item.fields.connectionId)
+    if (post) await redact(post, hooks, [error.id])
+  }
   return {
+    async restore() {
+      for (const post of hooks.tracked()) await redact(post, hooks, [], true)
+    },
     discover: (api, lists) => discover(api, lists, hooks),
     async validate(api, item, settings) {
       const { connectionId, action, kind, postFullname, postAt } = item.fields
@@ -531,6 +630,7 @@ export function redditAdapter(hooks: RedditHooks): Adapter {
         if (!item.title.trim()) return "Enter the post title."
       } else if (action !== "reply" || !commentId.test(item.id) || !postId.test(postFullname)) return "Select a Reddit comment."
       if (item.fields.answered) return "This account already replied to the comment."
+      if (item.fields.removed) return "This comment was removed or deleted."
       if (action === "reply") {
         const limit = await replyLimit(api)
         if (limit && [...item.body].length > limit) return `Shorten your reply to ${limit} characters or fewer.`
@@ -544,13 +644,14 @@ export function redditAdapter(hooks: RedditHooks): Adapter {
         const problem = action === "post" && postProblem(item, live)
         return problem || { notice: live.summary }
       } catch (error) {
+        await remember(item, error)
         if (error instanceof ReviewError) return error.message
         throw error
       }
     },
     preview,
     async dispatch(api, item, key) {
-      if (!key || approvedKey(item) !== key || item.state !== "checking" || item.receiptId) {
+      if (!key || approvedKey(item) !== key || item.state !== "checking" || item.receiptId || item.fields.removed) {
         return uncertain(item.receiptId)
       }
       const batch = await api.call<Batch>("smore_submit_reddit_outreach", {
@@ -563,7 +664,12 @@ export function redditAdapter(hooks: RedditHooks): Adapter {
       return delivery(await api.call<Batch>("smore_get_reddit_outreach", { batch_id: item.receiptId }), item, hooks)
     },
     async draft(api, item, examples) {
-      const thread = await replyThread(api, item, hooks.tracked())
+      const before = JSON.stringify(item)
+      const thread = await replyThread(api, item, hooks).catch(async error => {
+        await remember(item, error)
+        throw error
+      })
+      if (before !== JSON.stringify(item)) throw new ReviewError("The comment changed. Review it again.")
       const key = item.fields.draftKey ?? `reply:${Date.now().toString(36)}:${Math.random().toString(36).slice(2)}`
       const draft = await api.call<Writing>("smore_draft_reddit_reply", {
         model: "ember-reply-v1", idempotency_key: key, subreddit: item.fields.subreddit, thread, count: examples.length ? 3 : 1,

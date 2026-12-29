@@ -455,6 +455,96 @@ function replyContext(c = last) {
   } }
 }
 
+test("removed targets stay unavailable across refresh and reload while children keep their own drafts", async () => {
+  const child = comment("t1_child", "Alex", "A public question", first.comment_fullname)
+  const nested = comment("t1_nested", "Sam", "A follow-up", child.comment_fullname, later)
+  const other = comment("t1_other", "Lee", "A second question")
+  const { api, answers, requests } = tracking([first, child, nested, other])
+  const lists = { settings, sources: [] }
+  const store = await ledger()
+  let queue: Item[] = [{ ...post(), id: postFullname, title: tracked.title!, body: tracked.body!,
+    fields: { ...target, action: "track", postFullname } }]
+  const channel = adapter({ queue: () => queue, async redacted() { await store.write("queue", queue) } })
+  const read = async () => { queue = merge(queue, await channel.discover(api, lists)) }
+  const row = (id: string) => queue.find(r => r.id === id)!
+  await read()
+  row(first.comment_fullname).body = "  My own draft\n"
+  row(child.comment_fullname).body = "My reply to Alex"
+  row(nested.comment_fullname).suggestion = { id: batchId, type: "reply", platform: "reddit", after: 1 }
+  row(other.comment_fullname).body = "Saved for later"
+  skip(row(other.comment_fullname))
+  const gone = { ...first, body_untrusted: "[removed]", author_untrusted: "[deleted]" }
+  answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [gone, { ...other, body_untrusted: "[deleted]" }] }
+  await read()
+  queue = await store.read("queue", [])
+  await channel.restore()
+  assert.equal(row(first.comment_fullname).body, "  My own draft\n")
+  assert.ok(locked(row(first.comment_fullname)))
+  assert.equal(row(other.comment_fullname).state, "skipped")
+  assert.equal(row(other.comment_fullname).body, "Saved for later")
+  assert.equal(row(child.comment_fullname).body, "My reply to Alex")
+  assert.equal(row(nested.comment_fullname).suggestion, undefined)
+  for (const c of [child, nested]) {
+    const item = row(c.comment_fullname)
+    assert.ok(!locked(item) && item.context.includes(c.body_untrusted))
+    await assert.rejects(() => channel.draft(api, item, []), /incomplete/)
+  }
+  for (const c of [first, other]) {
+    assert.ok(!JSON.stringify(queue).includes(c.author_untrusted))
+    assert.ok(!JSON.stringify(queue).includes(c.body_untrusted))
+  }
+  assert.equal(requests("smore_draft_reddit_reply").length, 0)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+})
+
+test("first discovery omits explicit markers and the live check refuses an unflagged marker", async () => {
+  for (const body of ["[deleted]", "[removed]"]) {
+    const { api, answers, requests } = tracking([{ ...first, body_untrusted: body }, last])
+    let queue: Item[] = []
+    const channel = adapter({ queue: () => queue })
+    queue = merge([], await channel.discover(api, { settings, sources: [] }))
+    assert.deepEqual(queue.map(row => row.id), [last.comment_fullname])
+    const [item] = queue
+    item.body = "My reply"
+    answers.smore_get_reddit_posting_context = replyContext({ ...last, body_untrusted: body })
+    const guard = Guard(api, channel, async () => assert.fail("unexpected approval"), () => true)
+    assert.match((await guard.send(item, settings, async () => assert.fail("unexpected review")))!, /removed or deleted/)
+    assert.ok(locked(item))
+    assert.equal(item.body, "My reply")
+    assert.ok(!JSON.stringify(item).includes(last.body_untrusted))
+    assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  }
+})
+
+test("removal scrubs the third-party preview while retaining an existing delivery lock and receipt binding", async () => {
+  const { api, answers, requests } = tracking([first])
+  let queue: Item[] = []
+  const channel = adapter({ queue: () => queue })
+  const lists = { settings, sources: [] }
+  queue = merge([], await channel.discover(api, lists))
+  const [item] = queue
+  item.body = "My previous reply"
+  item.approval = { key: "prior", body: item.body, preview: `${item.context}\n\n${channel.preview(item)}` }
+  item.state = "checking"
+  item.receiptId = batchId
+  answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [{ ...first, body_untrusted: "[deleted]" }] }
+  await channel.discover(api, lists)
+  const store = await ledger()
+  await store.write("queue", queue)
+  const [saved] = await store.read("queue", [])
+  assert.equal(saved.state, "checking")
+  assert.equal(saved.approval?.key, "prior")
+  assert.equal(saved.receiptId, batchId)
+  assert.equal(saved.approval?.body, "My previous reply")
+  assert.ok(!JSON.stringify(saved).includes(first.author_untrusted))
+  assert.ok(!JSON.stringify(saved).includes(first.body_untrusted))
+  answers.smore_get_reddit_outreach = batch("queued")
+  assert.equal((await channel.receipt(api, saved)).state, "queued")
+  saved.body = "Other words"
+  assert.equal((await channel.receipt(api, saved)).state, "checking")
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+})
+
 test("Ember replies are requested only on demand; Voice polls, selects checked options and keeps learning examples local", async () => {
   const { api, answers, calls, requests } = tracking()
   const channel = adapter()
