@@ -12,7 +12,7 @@ import { visible } from "./core/surface"
 import { Tokens, tokens, type Palette } from "./core/tokens"
 import type { Contract as API, Filter, Item, Lists, Sample, Teammate } from "./core/types"
 import { blueprint } from "./blueprint"
-import { accounts, draftPost, existingPost, liveRules, redditAdapter, ReviewError, trackedPosts, type LiveRules } from "./adapter"
+import { accounts, draftPost, existingPost, liveRules, redditAdapter, replyApprovals, ReviewError, trackedPosts, type LiveRules } from "./adapter"
 import {
   choosePostDraft, factsText, FlowError, getTopPosts, getWatching, postWorkflow, sendTime,
   setWatching, startPostDraft, subredditName, type RankedDraft, type Trend,
@@ -506,8 +506,9 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
     const problem = await guard.send(item, lists.settings, async (_, parts) => {
       if (!await confirm(`${action}?`, parts.exact, action, parts.notice)) return false
       if (item.fields.postAt) sendTime(item.fields.postAt)
+      approvals.confirmed(item)
       return true
-    })
+    }).finally(approvals.finish)
     if (problem) message = problem
     else if (active() && item.approval) await check(item, item.fields.postAt ? 1 : 4)
   }
@@ -581,6 +582,7 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
     },
     async redacted(affected) {
       if (!active()) return
+      if (approvals.cancel(affected)) message = "The comment changed before sending. Your reply wasn’t sent."
       if (selected && affected.includes(selected)) close()
       redraw()
       await save()
@@ -590,7 +592,8 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
   })
   const replies = () => items.filter(item => item.fields.action === "reply")
   const unread = () => replies().filter(item => item.state === "pending").length
-  const guard = Guard(api, adapter, () => saveDelivery(selected), active)
+  const approvals = replyApprovals(adapter, () => saveDelivery(selected))
+  const guard = Guard(api, approvals.adapter, approvals.save, active)
   const tick = Tick(api, { ...adapter, async discover(client, options) {
     for (const item of items) {
       if (!active()) return []

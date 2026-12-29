@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { accounts, draftPost, existingPost, liveRules, redditAdapter, trackedPosts, type PostMetrics, type RedditHooks, type TrackedPost } from "../gui/adapter.ts"
+import { accounts, draftPost, existingPost, liveRules, redditAdapter, replyApprovals, trackedPosts, type PostMetrics, type RedditHooks, type TrackedPost } from "../gui/adapter.ts"
 import { Guard, locked, reconcile, skip } from "../gui/core/guard.ts"
 import { Ledger, merge } from "../gui/core/ledger.ts"
 import { Settings } from "../gui/core/settings.ts"
@@ -764,6 +764,80 @@ test("an unresolved older thread on a separate branch keeps its context and sugg
   assert.equal(queue[0].fields.removedComments, first.comment_fullname)
   assert.deepEqual(queue[2], saved)
 })
+
+for (const stage of ["first save", "dispatch", "second save", "confirmed delivery", "unrelated branch"]) {
+  for (const target of ["child", "parent"]) {
+    const marker = target === "parent" ? "[removed]" : "[deleted]"
+    const removed = stage === "unrelated branch" ? "another comment" : target
+    test(`${stage}: ${marker} on ${removed} only cancels a related undispatched approval`, async () => {
+      const parent = { ...first, author_untrusted: sender }
+      const child = comment("t1_child", "Alex", "A later question", first.comment_fullname)
+      const other = comment("t1_other", "Kim", "Second question")
+      const { api, answers, requests } = tracking([parent, child, other])
+      const lists = { settings, sources: [] }
+      const store = await ledger()
+      let queue: Item[] = []
+      const save = () => store.write("queue", queue)
+      const channel = adapter({ queue: () => queue, async redacted(affected) {
+        approvals.cancel(affected)
+        await save()
+      } })
+      queue = merge([], await channel.discover(api, lists))
+      const reply = () => queue.find(i => i.id === child.comment_fullname)!
+      const item = reply()
+      item.body = "  My own reply.\n"
+      await save()
+      answers.smore_get_reddit_posting_context = replyContext(child)
+      const gone = stage === "unrelated branch" ? other : target === "parent" ? parent : child
+      const comments = [{ ...gone, body_untrusted: marker }]
+      if (gone !== child) comments.push(child)
+      answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments }
+      const refresh = () => channel.discover(api, lists)
+      let writes = 0, key = ""
+      const approvals = replyApprovals(channel, async () => {
+        if (++writes === 1) key = item.approval!.key
+        const writing = save()
+        if ((writes === 1 && (stage === "first save" || stage === "unrelated branch")) ||
+            (writes === 2 && stage === "second save")) await refresh()
+        await writing
+      })
+      answers.smore_submit_reddit_outreach = async (args: Args) => {
+        if (stage === "dispatch" || stage === "confirmed delivery") await refresh()
+        if (stage === "confirmed delivery") return batch("sent", (args.rows as Args[])[0], "t1_out")
+        throw new Error("Unconfirmed delivery")
+      }
+      const guard = Guard(api, approvals.adapter, approvals.save, () => true)
+      await guard.send(item, settings, async (_, { exact }) => {
+        assert.ok(exact.endsWith(item.body))
+        approvals.confirmed(item)
+        return true
+      }).finally(approvals.finish)
+      assert.ok(key)
+      for (let i = 0; i < 2; i++) {
+        queue = await store.read("queue", [])
+        await channel.restore()
+      }
+      const saved = reply()
+      assert.equal(saved.body, "  My own reply.\n")
+      assert.equal(saved.receiptId, stage === "confirmed delivery" ? batchId : undefined)
+      assert.ok(!JSON.stringify(queue).includes(gone.body_untrusted))
+      if (stage !== "confirmed delivery" || target === "child") assert.equal(learn([], saved, settings), false)
+      let reviews = 0
+      await guard.send(saved, settings, async () => { reviews++; return false })
+      if (stage === "first save") {
+        assert.equal(saved.approval, undefined)
+        assert.equal(saved.state, target === "parent" ? "pending" : "skipped")
+        assert.equal(reviews, target === "parent" ? 1 : 0)
+        assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+      } else {
+        assert.equal(saved.approval?.key, key)
+        assert.equal(saved.state, stage === "confirmed delivery" ? "sent" : "checking")
+        assert.equal(reviews, 0)
+        assert.equal(requests("smore_submit_reddit_outreach").length, 1)
+      }
+    })
+  }
+}
 
 test("removal scrubs the third-party preview while retaining an existing delivery lock and receipt binding", async () => {
   const { api, answers, requests } = tracking([first])

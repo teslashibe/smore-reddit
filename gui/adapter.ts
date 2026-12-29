@@ -328,6 +328,37 @@ function approvedKey(item: Item) {
   if (approval && approval.body === item.body && approval.preview.endsWith(preview(item))) return approval.key
 }
 
+export function replyApprovals(adapter: Adapter, save: () => Promise<void>) {
+  let pending: { item: Item; approval?: Item["approval"] } | undefined
+  function finish() { pending = undefined }
+  return {
+    confirmed(item: Item) {
+      if (item.fields.action === "reply" && item.state === "pending" && !item.approval && !item.receiptId) pending = { item }
+    },
+    save() {
+      if (pending && !pending.approval) pending.approval = pending.item.approval
+      return save()
+    },
+    adapter: {
+      ...adapter,
+      dispatch(client: Contract, item: Item, key: string) {
+        finish()
+        return adapter.dispatch(client, item, key)
+      },
+    },
+    cancel(affected: readonly Item[]) {
+      if (!pending?.approval || !affected.includes(pending.item)) return
+      const { item, approval } = pending
+      if (item.approval !== approval || item.state !== "checking" || item.receiptId) return
+      finish()
+      delete item.approval
+      item.state = item.fields.removed ? "skipped" : "pending"
+      return true
+    },
+    finish,
+  }
+}
+
 function delivery(batch: Batch, item: Item, hooks: RedditHooks): Receipt {
   const { connectionId, sender, action } = item.fields
   const id = batch?.batch_id
