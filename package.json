@@ -1,0 +1,30 @@
+{
+  "name": "smore-reddit",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "S’more Reddit: Find trends, write posts and follow conversations with Rufus",
+  "repository": "https://github.com/teslashibe/smore-reddit",
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "gui",
+    "install.sh"
+  ],
+  "scripts": {
+    "typecheck": "bun scripts/check-rules.ts typecheck",
+    "check-rules": "bun scripts/check-rules.ts",
+    "manifest": "bun scripts/check-rules.ts manifest",
+    "test": "bun test",
+    "verify": "bun run typecheck && bun run check-rules && bun run manifest && bun test",
+    "sync-core": "bun scripts/scaffold.ts --sync-core",
+    "sync-camp": "bun scripts/sync-camp.ts"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.6.6",
+    "@types/bun": "1.4.3",
+    "ajv": "8.17.1",
+    "typescript": "5.9.3"
+  }
+}

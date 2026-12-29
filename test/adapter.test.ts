@@ -1,0 +1,581 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { accounts, draftPost, existingPost, liveRules, redditAdapter, trackedPosts, type PostMetrics, type RedditHooks, type TrackedPost } from "../gui/adapter.ts"
+import { Guard, locked, reconcile, skip } from "../gui/core/guard.ts"
+import { Ledger, merge } from "../gui/core/ledger.ts"
+import { Settings } from "../gui/core/settings.ts"
+import { Tick } from "../gui/core/tick.ts"
+import { pollReceipt } from "../gui/core/transport.ts"
+import { examples, learn, suggest } from "../gui/core/voice.ts"
+import type { Contract, Item, Sample } from "../gui/core/types.ts"
+
+const connectionId = "33333333-3333-4333-8333-333333333333"
+const batchId = "44444444-4444-4444-8444-444444444444"
+const sender = "Camper"
+const subreddit = "founders"
+const postFullname = "t3_abc"
+const target = { sender, subreddit, connectionId }
+const tracked: TrackedPost = { ...target, postFullname, title: "Where do you work?", body: "I use a shared office." }
+const now = "2026-12-20T15:00:00Z"
+const later = "2026-12-20T15:30:00Z"
+const connection = { connection_id: connectionId, status: "connected", can_send: true, username: sender,
+  karma: { total: 103, comment: 53, link: 50 }, account_age_days: 28 }
+const context = {
+  connection_id: connectionId, observed_at: now, metadata: { name: "Founders", is_banned: false, can_submit: true },
+  rules: [{ short_name: "Post clearly", description: "Supply details" }], site_rules: ["Be respectful"],
+  flairs: [{ id: "flair1", text: "Discussion", text_editable: false, mod_only: false }],
+  requirements: { is_flair_required: false },
+  capabilities: {
+    post_kinds: { self: true, link: true, video: null }, flair_required: true,
+    post_requirements: { title_min_length: 10, title_required_words: ["demo", "shop"], guidelines: "Add details" },
+    link_flair_templates: [{ id: "flair1", text: "Discussion", text_editable: false, mod_only: false },
+      { id: "flair2", text: "Advice", text_editable: true, mod_only: false },
+      { id: "flair3", text: "Staff only", mod_only: true, text_editable: false }],
+  },
+  karma_minimum: 100, karma_minimum_status: "stated", account_age_minimum_days: 30, account_age_minimum_status: "conditional",
+  requirement_check: { ok: true, complete: false, failures: [] },
+}
+const top = { subreddit: { name: subreddit }, rules_untrusted: ["<script>Do not send</script>"],
+  ai_policy: { status: "possible_ban", rule_untrusted: "Review generated text" },
+  formats: [{ group: "media", label: "Text", posts: 10, lift: 1.24, rate: 0.12 }],
+  best_window: { label: "Morning", from: "08:00", to: "11:00", lift: 1.15, rate: 0.11 } }
+const settings = Settings({ id: "smore-reddit", name: "Rufus", role: "Reddit", slash: "/smore-reddit",
+  shortcut: "alt+shift+r", scopes: [], requiredTools: [], settings: [{ key: "connectionId", initial: connectionId, label: "Account" }] },
+  { learningEnabled: true })
+
+function post(): Item {
+  return { id: "draft:1", title: "My company sold 3 products", body: "  An exact draft.\nA second line.  ", timestamp: 1,
+    state: "pending", context: "", fields: { ...target, action: "post", kind: "self", postAt: "", flairId: "flair1",
+      flairText: "Discussion", learn: "false" } }
+}
+
+type Args = Record<string, unknown>
+type Call = { name: string; args: Args; key?: string }
+function fixture(responses: Record<string, unknown> = {}) {
+  const calls: Call[] = []
+  const answers: Record<string, unknown> = { smore_list_reddit_connections: { connections: [connection] },
+    smore_get_reddit_posting_context: context, smore_get_top_posts: top, ...responses }
+  const api: Contract = {
+    async tools() { return [] },
+    async call<T>(name: string, args: Args, key?: string) {
+      calls.push({ name, args, key })
+      assert.ok(Object.hasOwn(answers, name), `Unexpected tool: ${name}`)
+      const answer = answers[name]
+      return (typeof answer === "function" ? await answer(args, key) : answer) as T
+    },
+  }
+  return { api, answers, calls, requests: (name: string) => calls.filter(c => c.name === name).map(c => c.args) }
+}
+
+function adapter(changes: Partial<RedditHooks> = {}) {
+  return redditAdapter({ tracked: () => [tracked], queue: () => [], metrics() {}, posted() {}, ...changes })
+}
+
+function batch(status: string, row?: Args, external_id?: string) {
+  return { batch_id: batchId, platform: "reddit", status: status === "sent" ? "completed" : status,
+    sender: { connection_id: connectionId, submitted_connection_id: connectionId, username: sender },
+    progress: { total: 1, sending: 0, queued: 0, sent: 0, send_unknown: 0, failed: 0, cancelled: 0,
+      [status === "scheduled" ? "queued" : status]: 1 },
+    ...(row && { rows: [{ ...row, status, external_id, attempts: 1 }] }) }
+}
+
+async function ledger() {
+  const files = new Map<string, string>()
+  const store = Ledger({
+    async StatAsync(path) { return { exists: files.has(path), isDir: false, size: 0, modified: 0 } },
+    async ReadFileAsync(path) { return { text: files.get(path) } },
+    async WriteFileAsync(path, data) { files.set(path, String(data)); return { ok: true } },
+  }, "smore-reddit", "local", () => true)
+  await store.read("queue", [])
+  return store
+}
+
+test("live rules compare current standing and combine the selected community’s capabilities, rules, AI policy and benchmarks", async () => {
+  const { api, calls, requests } = fixture({ smore_list_reddit_connections: { connections: [
+    { ...connection, status: "disconnected" }, { ...connection, can_send: false }, { ...connection, username: undefined },
+    { ...connection, username: "u/Camper" },
+  ] } })
+  const item = post()
+  assert.deepEqual(await accounts(api), [{ sender, connectionId, karma: 103, ageDays: 28 }])
+  const live = await liveRules(api, item)
+  assert.deepEqual(requests("smore_get_reddit_posting_context"),
+    [{ connection_id: connectionId, subreddit, title: item.title, kind: "self", body: item.body }])
+  assert.deepEqual(requests("smore_get_top_posts"), [{ subreddit }])
+  assert.equal(calls.length, 4)
+  assert.equal(live.flairRequired, true)
+  assert.deepEqual(live.flairs, [{ id: "flair1", text: "Discussion", editable: false }, { id: "flair2", text: "Advice", editable: true }])
+  assert.deepEqual(live.postKinds, context.capabilities.post_kinds)
+  assert.deepEqual(live.requirements, context.capabilities.post_requirements)
+  assert.deepEqual(live.check, context.requirement_check)
+  assert.deepEqual(live.formats, top.formats)
+  assert.deepEqual(live.bestWindow, top.best_window)
+  for (const text of ["Karma: 103 · minimum: 100 (stated)", "Account age (days): 28 · minimum: 30 (conditional)",
+    "Flair: required", "link: allowed", "Partial check", "Post clearly: Supply details", "Be respectful",
+    "08:00–11:00 UTC", "Text 1.24×", "<script>Do not send</script>", "possible ban", "Review generated text"]) {
+    assert.ok(live.summary.includes(text), text)
+  }
+  item.title = ""
+  item.body = ""
+  await liveRules(api, item)
+  assert.deepEqual(requests("smore_get_reddit_posting_context")[1], { connection_id: connectionId, subreddit, kind: "self" })
+})
+
+test("the post writer forwards the reviewed plan and its key to the post drafting tool", async () => {
+  const { api, calls } = fixture({ smore_draft_reddit_post: { draft_id: batchId } })
+  const key = "post:fixture:1"
+  const input = { subreddit, idempotency_key: key, count: 3, plan: { format: "text only", length_words: 120,
+    angle: "Working from a shared office", points: [{ point: "Meeting people", evidence: "I met my neighbor" },
+      { point: "Buying furniture", evidence: "I bought a chair" }], author_specifics: ["I share an office"], closing: "" } }
+  assert.deepEqual(await draftPost(api, input), { draft_id: batchId })
+  assert.deepEqual(calls, [{ name: "smore_draft_reddit_post", args: { ...input, model: "ember-v1" }, key }])
+})
+
+test("Guard re-reads on every review and refuses changed accounts, live failures, unsupported kinds and stale flairs", async () => {
+  const { api, answers, requests } = fixture()
+  const item = post()
+  const guard = Guard(api, adapter(), async () => assert.fail("unexpected save"), () => true)
+  const blocked = async (reason: RegExp) => {
+    assert.match((await guard.send(item, settings, async () => assert.fail("unexpected preview")))!, reason)
+    assert.equal(item.state, "pending")
+  }
+  await liveRules(api, item)
+  answers.smore_list_reddit_connections = { connections: [{ ...connection, username: "SomeoneElse" }] }
+  await blocked(/Reconnect/)
+  answers.smore_list_reddit_connections = { connections: [connection] }
+  answers.smore_get_reddit_posting_context = { ...context, requirement_check: { complete: false, ok: false,
+    failures: [{ field: "title", rule: "title_required_words", values: ["community", "support"] }] } }
+  await blocked(/title required words: community, support/)
+  answers.smore_get_reddit_posting_context = { ...context, capabilities: { ...context.capabilities, post_kinds: { self: false } } }
+  await blocked(/self posts/)
+  answers.smore_get_reddit_posting_context = context
+  item.fields.flairText = "Old name"
+  await blocked(/flair changed/)
+  item.fields.flairId = item.fields.flairText = ""
+  await blocked(/required flair/)
+  item.fields.flairId = "flair1"
+  item.fields.flairText = "Discussion"
+  assert.equal(await guard.send(item, settings, async () => false), undefined)
+  const changed = await guard.send(item, settings, async () => { item.body += "changed"; return true })
+  assert.match(changed!, /draft changed/)
+  assert.equal(requests("smore_get_reddit_posting_context").length, 7)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+})
+
+test("approved scheduled text is sent exactly once and only a matching polled row persists the resulting post", async () => {
+  const { api, answers, requests, calls } = fixture({ smore_submit_reddit_outreach: batch("scheduled") })
+  const store = await ledger()
+  const item = post()
+  item.fields.postAt = new Date(Date.now() + 3600000).toISOString()
+  const channel = adapter({ queue: () => [item], posted(row, id) { assert.equal(row.id, item.id); item.fields.postFullname = id } })
+  const save = () => store.write("queue", [item])
+  const guard = Guard(api, channel, save, () => true)
+  await guard.send(item, settings, async (text, parts) => {
+    assert.ok(text.includes("Review generated text"))
+    assert.equal(parts.exact, `From: u/Camper\nTo: r/founders\nWhen: ${item.fields.postAt}\nText post\n` +
+      `Flair: Discussion (flair1)\nTitle: ${item.title}\n\n${item.body}`)
+    return true
+  })
+  const key = item.approval!.key
+  const row = { row_id: key, action: "post", kind: "self", title: item.title, body: item.body, subreddit,
+    scheduled_at: item.fields.postAt, flair_id: "flair1" }
+  assert.deepEqual(requests("smore_submit_reddit_outreach"), [{ connection_id: connectionId, idempotency_key: key, rows: [row] }])
+  assert.equal(calls.at(-1)?.key, key)
+  assert.equal(item.state, "queued")
+  assert.equal(item.receiptId, batchId)
+  const responses = [batch("sending", row), batch("sent", row, postFullname)]
+  answers.smore_get_reddit_outreach = () => responses.shift()
+  const waits: number[] = []
+  await pollReceipt(async () => {
+    const result = await channel.receipt(api, item)
+    reconcile(item, result)
+    await save()
+    return result
+  }, async seconds => waits.push(seconds), () => true)
+  assert.deepEqual(waits, [2])
+  assert.deepEqual(requests("smore_get_reddit_outreach"), [{ batch_id: batchId }, { batch_id: batchId }])
+  const [saved] = await store.read("queue", [])
+  assert.equal(saved.state, "sent")
+  assert.equal(saved.fields.postFullname, postFullname)
+  assert.equal(learn([], saved, settings), false)
+  await guard.send(item, settings, async () => true)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 1)
+})
+
+test("a link uses only link_url; send_unknown, mismatched and partial receipts stay locked across reload", async () => {
+  const { api, answers, requests } = fixture({ smore_submit_reddit_outreach: batch("queued") })
+  const item = post()
+  item.fields.kind = "link"
+  item.body = "https://example.test/one?a=%20&b=2"
+  const store = await ledger()
+  const channel = adapter({ posted() { assert.fail("unconfirmed post") } })
+  const guard = Guard(api, channel, () => store.write("queue", [item]), () => true)
+  await guard.send(item, settings, async (_, { exact }) => { assert.ok(exact.endsWith("\n\n" + item.body)); return true })
+  const input = { subreddit, kind: "link", title: item.title, link_url: item.body }
+  assert.deepEqual(requests("smore_get_reddit_posting_context"), [{ connection_id: connectionId, ...input }])
+  const key = item.approval!.key
+  const row = { ...input, action: "post", row_id: key, flair_id: "flair1" }
+  assert.deepEqual(requests("smore_submit_reddit_outreach")[0].rows, [row])
+  const sent = batch("sent", row, postFullname)
+  for (const answer of [batch("send_unknown", row, postFullname), { ...sent, progress: { ...sent.progress, send_unknown: 1 } },
+    { ...sent, progress: { ...sent.progress, queued: 1 } }, { ...sent, progress: { ...sent.progress, sending: 1 } },
+    { ...sent, batch_id: "wrong-batch" }, { ...sent, sender: { connection_id: "wrong-account" } },
+    batch("sent", { ...row, row_id: "wrong" }, postFullname), batch("sent", { ...row, title: "Changed" }, postFullname),
+    batch("sent", row, "t1_wrong"), batch("sent", row), batch("sent")]) {
+    answers.smore_get_reddit_outreach = answer
+    reconcile(item, await channel.receipt(api, item))
+    assert.equal(item.state, "checking")
+    assert.equal(item.receiptId, batchId)
+    assert.equal(item.fields.postFullname, undefined)
+  }
+  await store.write("queue", [item])
+  const [pending] = await store.read("queue", [])
+  assert.equal(locked(pending), true)
+  await guard.send(pending, settings, async () => assert.fail("second approval"))
+  assert.equal(requests("smore_submit_reddit_outreach").length, 1)
+})
+
+test("a lost submit response leaves an approved lock and cannot trigger an invented lookup or a retry", async () => {
+  const { api, requests } = fixture({ smore_submit_reddit_outreach() { throw new Error("offline") } })
+  const channel = adapter()
+  const guard = Guard(api, channel, async () => {}, () => true)
+  const item = post()
+  await guard.send(item, settings, async () => true)
+  assert.equal(item.state, "checking")
+  assert.equal(item.receiptId, undefined)
+  assert.equal((await channel.receipt(api, item)).state, "checking")
+  await guard.send(item, settings, async () => true)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 1)
+  assert.equal(requests("smore_get_reddit_outreach").length, 0)
+})
+
+test("a receipt cannot add a schedule, flair or content to the approved post or validate a changed local preview", async () => {
+  const { api, answers, requests } = fixture({ smore_submit_reddit_outreach: batch("queued"),
+    smore_get_reddit_posting_context: { ...context, capabilities: { ...context.capabilities, flair_required: false } } })
+  const item = post()
+  item.fields.flairId = item.fields.flairText = ""
+  const channel = adapter({ posted() { assert.fail("inconsistent receipt") } })
+  await Guard(api, channel, async () => {}, () => true).send(item, settings, async () => true)
+  const [submitted] = requests("smore_submit_reddit_outreach")
+  const [row] = submitted.rows as Args[]
+  for (const change of [{ scheduled_at: later }, { flair_id: "flair1" }, { link_url: "https://example.test/" },
+    { first_comment: "Extra text" }, { flair_text: "Unapproved" }]) {
+    answers.smore_get_reddit_outreach = batch("sent", { ...row, ...change }, postFullname)
+    reconcile(item, await channel.receipt(api, item))
+    assert.equal(item.state, "checking")
+    assert.equal(item.receiptId, batchId)
+  }
+  item.title = "An edited title after approval"
+  answers.smore_get_reddit_outreach = batch("sent", { ...row, title: item.title }, postFullname)
+  reconcile(item, await channel.receipt(api, item))
+  assert.equal(item.state, "checking")
+  assert.equal(requests("smore_submit_reddit_outreach").length, 1)
+})
+
+test("wrong account, bad schedule, unauthorised dispatch and a confirmed refusal cannot result in another send", async () => {
+  const { api, answers, requests } = fixture({ smore_submit_reddit_outreach: batch("queued") })
+  const item = post()
+  const channel = adapter()
+  const guard = Guard(api, channel, async () => {}, () => true)
+  assert.equal((await channel.dispatch(api, item, "missing-approval")).state, "checking")
+  const wrongAccount = { ...settings, channel: { connectionId, sender: "another" } }
+  assert.match((await guard.send(item, wrongAccount, async () => assert.fail("changed sender")))!, /account/)
+  item.fields.postAt = "2099-12-01"
+  assert.match((await guard.send(item, settings, async () => assert.fail("bad schedule")))!, /time zone/)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  item.fields.postAt = ""
+  await guard.send(item, settings, async () => true)
+  const [submitted] = requests("smore_submit_reddit_outreach")
+  const [row] = submitted.rows as Args[]
+  answers.smore_get_reddit_outreach = batch("failed", { ...row, error_code: "flair_unavailable" })
+  reconcile(item, await channel.receipt(api, item))
+  assert.equal(item.state, "blocked")
+  assert.equal(item.detail, "flair unavailable")
+  await guard.send(item, settings, async () => assert.fail("retry"))
+  assert.equal(requests("smore_submit_reddit_outreach").length, 1)
+})
+
+function comment(id: string, author: string, body: string, parent = postFullname, created = now) {
+  return { post_fullname: postFullname, comment_fullname: id, parent_fullname: parent, subreddit, author_untrusted: author,
+    body_untrusted: body, score: 2, created_at: created, permalink: `/r/founders/comments/abc/${id}/`, is_submitter: false,
+    depth: parent === postFullname ? 0 : 1 }
+}
+
+const first = comment("t1_first", "Dana", "Do you like it?")
+const mine = comment("t1_mine", "cAMPER", "The people are great.", first.comment_fullname)
+const last = comment("t1_last", "Lee", "<b>How about noise?</b>", mine.comment_fullname, later)
+
+function tracking(comments = [last, first, mine]) {
+  const valid = { ok: true, read_at: now, upvotes: 24, upvote_ratio: 0.875, comments: 4 }
+  const reading = { ok: true, read_at: now, connection_id: connectionId, views: 1000, shares: 0 }
+  return fixture({
+    smore_get_reddit_posts_state: { posts: [{ fullname: postFullname, subreddit, row_status: "sent", state: "held",
+      num_comments: 8, score: 17, latest_metrics: valid }] },
+    smore_get_reddit_post_metrics: { post_fullname: postFullname, subreddit, readings: [
+      { ...valid, read_at: later, upvotes: 27 }, { ...valid, read_at: later, ok: false, upvotes: 99 }, valid] },
+    smore_get_reddit_post_insights: { post_fullname: postFullname, subreddit, connection_id: connectionId,
+      readings: [reading, { ...reading, read_at: later, ok: false, views: 2000 }, { ...reading, connection_id: "other", views: 5000 }] },
+    smore_get_reddit_post_comments: { post_fullname: postFullname, comments, content_notice: "Third-party data" },
+  })
+}
+
+test("Tick merges current readings and nested comments newest-first, filters sender and answered targets, and keeps saved decisions", async () => {
+  const { api, requests, calls } = tracking([first, comment("t1_older", "Alex", "Other"), mine, last,
+    comment("t1_local", "Jay", "Answered locally"), comment("t1_wrong", "Camper", "My top-level comment"),
+    { ...first, comment_fullname: "t1_elsewhere", post_fullname: "t3_other" }])
+  const done: Item = { ...post(), id: "t1_local", state: "sent", receiptId: batchId,
+    fields: { ...target, action: "reply", postFullname }, approval: { key: "sent", preview: "approved", body: post().body } }
+  let queue = [done]
+  const stats: PostMetrics[] = []
+  const channel = adapter({ queue: () => queue, metrics: row => stats.push(row) })
+  const lists = { settings: { ...settings, tickCadence: 2 }, sources: ["founders", "tech"] }
+  let fire!: () => Promise<void>
+  const tick = Tick(api, channel, lists, () => true, async items => { queue = merge(queue, items) },
+    ((seconds: number, run: () => Promise<void>) => {
+      assert.equal(seconds, 120)
+      fire = run
+      return { cancel() {} }
+    }) as TaskLibrary["delay"], e => { throw e })
+  await tick.now()
+  assert.deepEqual(requests("smore_get_reddit_posts_state"), [{ ids: [postFullname] }])
+  assert.deepEqual(requests("smore_get_reddit_post_metrics"), [{ post_fullname: postFullname }])
+  assert.deepEqual(requests("smore_get_reddit_post_insights"), [{ post_fullname: postFullname }])
+  assert.deepEqual(requests("smore_get_reddit_post_comments"), [{ post_fullname: postFullname, sort: "new", depth: 6, limit: 25 }])
+  assert.deepEqual(stats[0], { postFullname, state: "held", views: 1000, shares: 0, upvotes: 27, upvoteRatio: 0.875,
+    comments: 8, summary: "Held for moderator review · Views: 1000 · Shares: 0 · Upvotes: 27 · Upvote ratio: 87.5% · Comments: 8" })
+  assert.deepEqual(queue.map(i => [i.id, i.state, i.body]), [
+    ["t1_last", "pending", ""], ["t1_older", "pending", ""], ["t1_local", "sent", post().body],
+  ])
+  assert.equal(queue[0].fields.parentFullname, mine.comment_fullname)
+  assert.ok(queue[0].context.includes(last.body_untrusted))
+  queue[0].body = "Manual words"
+  skip(queue[1])
+  tick.schedule()
+  await fire()
+  tick.dispose()
+  assert.equal(stats.length, 2)
+  assert.equal(calls.length, 8)
+  assert.equal(queue.length, 3)
+  assert.equal(queue[0].body, "Manual words")
+  assert.equal(queue[1].state, "skipped")
+  assert.equal(queue[2], done)
+})
+
+test("tracking a selected post can still load comments without author insights or an outreach history", async () => {
+  const { api, answers } = tracking()
+  answers.smore_get_reddit_posts_state = answers.smore_get_reddit_post_metrics = () => { throw { code: "invalid_response" } }
+  answers.smore_get_reddit_post_insights = () => { throw { code: "account_forbidden" } }
+  const stats: PostMetrics[] = []
+  const channel = adapter({ metrics: row => stats.push(row) })
+  const result = await channel.discover(api, { settings, sources: [] })
+  assert.deepEqual(result.map(c => c.id), [last.comment_fullname])
+  assert.equal(stats[0].state, "unknown")
+  assert.equal(stats[0].views, null)
+  answers.smore_get_reddit_posts_state = () => { throw { code: "charge_pending" } }
+  await assert.rejects(() => channel.discover(api, { settings, sources: [] }), { code: "charge_pending" })
+})
+
+test("manual tracking verifies the post, author, subreddit and connection before adding a thread", async () => {
+  const { api, answers, requests } = fixture()
+  const live = replyContext()
+  const approved = () => existingPost(api, target, subreddit, postFullname)
+  await assert.rejects(() => existingPost(api, target, subreddit, "t1_wrong"), /post ID/)
+  assert.equal(requests("smore_get_reddit_posting_context").length, 0)
+  for (const mismatch of [{ author: "SomeoneElse" }, { subreddit: "elsewhere" }, { fullname: "t3_other" }, { post_fullname: "t3_other" }]) {
+    answers.smore_get_reddit_posting_context = { ...live, thread: { ...live.thread, post: { ...live.thread.post, ...mismatch } } }
+    await assert.rejects(approved, /selected account/)
+  }
+  for (const mismatch of [{ connection_id: "wrong" }, { metadata: { name: "Other" } }, { thread: undefined }]) {
+    answers.smore_get_reddit_posting_context = { ...live, ...mismatch }
+    await assert.rejects(approved, /selected account/)
+  }
+  answers.smore_get_reddit_posting_context = live
+  const saved = await approved()
+  assert.deepEqual(requests("smore_get_reddit_posting_context").at(-1), { connection_id: connectionId, subreddit, post_fullname: postFullname })
+  assert.deepEqual(trackedPosts([post(), saved]), [{ ...tracked, existing: true }])
+})
+
+test("an existing post without a S’more delivery or a readable thread leaves other posts and metrics available", async () => {
+  const { api, answers, requests } = tracking([first])
+  const prior = { ...tracked, existing: true, postFullname: "t3_other" }
+  const batch = answers.smore_get_reddit_posts_state
+  const comments = answers.smore_get_reddit_post_comments
+  answers.smore_get_reddit_posts_state = ({ ids }: Args) => {
+    if ((ids as string[]).includes(prior.postFullname)) throw { code: "invalid_response" }
+    return batch
+  }
+  answers.smore_get_reddit_post_comments = ({ post_fullname }: Args) => {
+    if (post_fullname === prior.postFullname) throw { code: "invalid_response" }
+    return comments
+  }
+  const stats: PostMetrics[] = []
+  const channel = adapter({ tracked: () => [prior, tracked], metrics: row => stats.push(row) })
+  const rows = await channel.discover(api, { settings, sources: [] })
+  assert.deepEqual(requests("smore_get_reddit_posts_state"), [{ ids: [postFullname] }, { ids: [prior.postFullname] }])
+  assert.deepEqual(rows.map(row => row.id), [first.comment_fullname])
+  assert.equal(stats[0].state, "held")
+  assert.equal(stats[0].comments, 8)
+  assert.match(stats[1].summary, /Comments unavailable/)
+  for (const code of ["missing_scope", "charge_pending", "credits_exhausted", "rate_limited", "offline"]) {
+    answers.smore_get_reddit_post_comments = () => { throw { code } }
+    await assert.rejects(() => channel.discover(api, { settings, sources: [] }), { code })
+  }
+})
+
+test("Tick batches only selected posts, never imports a send_unknown thread and applies a global limit across threads", async () => {
+  const { api, answers, requests } = tracking()
+  const posts = [tracked, { ...tracked, postFullname: "t3_two" }, { ...tracked, postFullname: "t3_maybe" }]
+  answers.smore_get_reddit_posts_state = { posts: posts.map((p, index) => ({
+    fullname: p.postFullname, subreddit, state: index === 1 ? "removed" : "live", row_status: index === 2 ? "send_unknown" : "sent",
+  })) }
+  answers.smore_get_reddit_post_comments = ({ post_fullname }: Args) => {
+    const isFirst = post_fullname === postFullname
+    const c = isFirst ? first : comment("t1_two", "Alex", "A later reply", "t3_two", later)
+    return { post_fullname, comments: [{ ...c, post_fullname }] }
+  }
+  let queue: Item[] = []
+  const stats: PostMetrics[] = []
+  const channel = adapter({ tracked: () => [...posts, tracked], metrics: row => stats.push(row) })
+  const tick = Tick(api, channel, { settings: { ...settings, maxItemsPerTick: 1 }, sources: [] }, () => true,
+    async rows => { queue = merge(queue, rows) }, () => ({ cancel() {} }), e => { throw e })
+  await tick.now()
+  tick.dispose()
+  assert.deepEqual(requests("smore_get_reddit_posts_state"), [{ ids: posts.map(p => p.postFullname) }])
+  assert.deepEqual(requests("smore_get_reddit_post_comments").map(r => r.post_fullname), [postFullname, "t3_two"])
+  assert.deepEqual(stats.map(s => s.state), ["live", "removed"])
+  assert.equal(stats[1].views, null)
+  assert.equal(stats[1].upvotes, null)
+  assert.deepEqual(queue.map(row => row.id), ["t1_two"])
+})
+
+function replyContext(c = last) {
+  const common = { post_fullname: postFullname, subreddit, locked: false, archived: false, removed: false }
+  return { ...context, requirement_check: undefined, thread: {
+    post: { ...common, fullname: postFullname, author: sender, title: tracked.title, body: tracked.body },
+    parent: { ...common, fullname: c.comment_fullname, parent_fullname: c.parent_fullname, author: c.author_untrusted, body: c.body_untrusted },
+  } }
+}
+
+test("Ember replies are requested only on demand; Voice polls, selects checked options and keeps learning examples local", async () => {
+  const { api, answers, calls, requests } = tracking()
+  const channel = adapter()
+  const [item] = merge([], await channel.discover(api, { settings, sources: [] }))
+  const metadata = { draft_id: batchId, platform: "reddit", type: "reply", poll_after_s: 0, ai_policy: { status: "no_rule_found" } }
+  answers.smore_draft_reddit_reply = { ...metadata, state: "queued" }
+  answers.smore_get_draft = { ...metadata, state: "ready", options: [
+    { body: "A failed suggestion", facts: { local_check: "fail" } },
+    { body: "Quiet.", facts: { local_check: "pass" } },
+    { body: "The phone rooms are pretty quiet here.", facts: { local_check: "pass" } },
+  ] }
+  assert.equal(item.body, "")
+  assert.equal(requests("smore_draft_reddit_reply").length, 0)
+  const samples = ["The tea in our kitchen is delicious."]
+  const queued = await suggest(api, channel, item, samples)
+  item.suggestion = queued.pending
+  assert.ok(item.suggestion)
+  const submission = calls.at(-1)!
+  assert.equal(submission.name, "smore_draft_reddit_reply")
+  assert.match(submission.key!, /^[A-Za-z0-9._:-]{8,128}$/)
+  assert.deepEqual(submission.args, { idempotency_key: submission.key, subreddit, model: "ember-reply-v1", count: 3,
+    thread: [{ from: sender, title: tracked.title, body: tracked.body },
+      ...[first, mine, last].map(c => ({ from: c.author_untrusted, body: c.body_untrusted }))] })
+  assert.equal((await suggest(api, channel, item, samples)).text, "The phone rooms are pretty quiet here.")
+  assert.deepEqual(requests("smore_get_draft"), [{ draft_id: batchId }])
+  assert.equal(requests("smore_draft_reddit_reply").length, 1)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  assert.equal(item.body, "")
+})
+
+test("a parent outside the comments page is resolved on demand with the real post and all ancestors", async () => {
+  const { api, answers, requests } = tracking([last])
+  const channel = adapter({ tracked: () => [{ ...target, postFullname }] })
+  const [item] = merge([], await channel.discover(api, { settings, sources: [] }))
+  answers.smore_get_reddit_posting_context = (args: Args) => replyContext(args.parent_comment_fullname === mine.comment_fullname ? mine : first)
+  answers.smore_draft_reddit_reply = { draft_id: batchId, platform: "reddit", type: "reply", poll_after_s: 1, state: "queued" }
+  await channel.draft(api, item, [])
+  assert.deepEqual(requests("smore_get_reddit_posting_context"), [mine, first].map(c =>
+    ({ connection_id: connectionId, subreddit, post_fullname: postFullname, parent_comment_fullname: c.comment_fullname })))
+  assert.deepEqual(requests("smore_draft_reddit_reply")[0].thread, [
+    { from: sender, title: tracked.title, body: tracked.body },
+    ...[first, mine, last].map(c => ({ from: c.author_untrusted, body: c.body_untrusted })),
+  ])
+  answers.smore_get_reddit_posting_context = replyContext(last)
+  await assert.rejects(() => channel.draft(api, item, []), /unavailable/)
+  assert.equal(requests("smore_draft_reddit_reply").length, 1)
+})
+
+test("a reply beyond the published message length stays editable before approval", async () => {
+  const { api, answers, requests } = tracking()
+  api.tools = async () => [{ name: "smore_submit_reddit_outreach", inputSchema: { type: "object", properties: {
+    rows: { items: { oneOf: [
+      { properties: { action: { enum: ["dm"] }, message: { maxLength: 2 } } },
+      { properties: { action: { enum: ["reply"] }, message: { maxLength: 5 } } },
+    ] } },
+  } } }]
+  const channel = adapter()
+  const [item] = merge([], await channel.discover(api, { settings, sources: [] }))
+  answers.smore_get_reddit_posting_context = replyContext()
+  const guard = Guard(api, channel, async () => assert.fail("unexpected save"), () => true)
+  item.body = "Hello 🌿"
+  assert.match((await guard.send(item, settings, async () => assert.fail("oversized preview")))!, /5 characters/)
+  assert.equal(locked(item), false)
+  assert.equal(item.body, "Hello 🌿")
+  item.body = "Hey 🌿"
+  let reviews = 0
+  await guard.send(item, settings, async (_, { exact }) => {
+    reviews++
+    assert.ok(exact.endsWith("Hey 🌿"))
+    return false
+  })
+  assert.equal(reviews, 1)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+})
+
+test("Guard targets the live parent; only a confirmed delivery of the exact approved reply can teach Voice", async () => {
+  const { api, answers, requests } = tracking()
+  const channel = adapter()
+  const [item] = merge([], await channel.discover(api, { settings, sources: [] }))
+  const samples: Sample[] = []
+  const guard = Guard(api, channel, async () => {}, () => true)
+  const text = "  I like the small rooms.\nOne is always free.  "
+  item.body = text
+  assert.equal(learn(samples, item, settings), false)
+  answers.smore_get_reddit_posting_context = replyContext(first)
+  assert.match((await guard.send(item, settings, async () => assert.fail("wrong target")))!, /unavailable/)
+  answers.smore_get_reddit_posting_context = replyContext()
+  await guard.send(item, settings, async () => false)
+  assert.equal(learn(samples, item, settings), false)
+  assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  answers.smore_submit_reddit_outreach = batch("queued")
+  await guard.send(item, settings, async (_, { exact }) => {
+    assert.ok(exact.includes(item.title))
+    assert.ok(exact.includes(`Post: ${postFullname} · Comment: ${item.id}`))
+    assert.ok(exact.endsWith("\n\n" + text))
+    return true
+  })
+  assert.deepEqual(requests("smore_get_reddit_posting_context").at(-1),
+    { connection_id: connectionId, subreddit, post_fullname: postFullname, parent_comment_fullname: item.id })
+  const key = item.approval!.key
+  const row = { action: "reply", row_id: key, subreddit, post_fullname: postFullname, parent_comment_fullname: item.id, message: text }
+  assert.deepEqual(requests("smore_submit_reddit_outreach"), [{ connection_id: connectionId, idempotency_key: key, rows: [row] }])
+  assert.equal(learn(samples, item, settings), false)
+  const sent = batch("sent", row, "t1_reply")
+  for (const response of [batch("send_unknown", row, "t1_reply"), batch("sent", { ...row, message: "Other" }, "t1_reply"),
+    { ...sent, progress: { ...sent.progress, failed: 1 } }, { ...sent, progress: { ...sent.progress, cancelled: 1 } },
+    batch("sent", { ...row, scheduled_at: later }, "t1_reply"),
+    batch("sent", { ...row, parent_comment_fullname: "t1_other" }, "t1_reply"), batch("sent", row, postFullname)]) {
+    answers.smore_get_reddit_outreach = response
+    reconcile(item, await channel.receipt(api, item))
+    assert.equal(item.state, "checking")
+    assert.equal(learn(samples, item, settings), false)
+  }
+  answers.smore_get_reddit_outreach = batch("sent", row, "t1_reply")
+  reconcile(item, await channel.receipt(api, item))
+  assert.equal(item.state, "sent")
+  assert.equal(learn(samples, item, { ...settings, learningEnabled: false }), false)
+  assert.equal(learn(samples, item, settings), true)
+  assert.equal(learn(samples, item, settings), false)
+  assert.deepEqual(samples, [{ key, body: text }])
+  assert.equal(settings.learningThreshold, 100)
+  assert.deepEqual(examples(samples, settings), [])
+  assert.deepEqual(examples(samples, { ...settings, learningThreshold: 1 }), [text])
+})
