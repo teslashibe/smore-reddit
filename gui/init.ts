@@ -585,6 +585,7 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
       redraw()
       await save()
     },
+    linked: () => save(),
     reviewed: workflow.reviewed,
   })
   const replies = () => items.filter(item => item.fields.action === "reply")
@@ -597,7 +598,7 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
     }
     return adapter.discover(client, options)
   } }, lists, active, async rows => {
-    items = merge(items, rows)
+    items = merge(items, adapter.current(rows))
     await save()
     if (active()) redraw()
   }, task.delay, error)

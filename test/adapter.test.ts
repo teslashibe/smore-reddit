@@ -557,6 +557,158 @@ for (const order of ["rules first", "context first"]) {
   }
 }
 
+for (const marker of ["[removed]", "[deleted]"]) {
+  test(`a late comments page cannot restore ${marker} targets or ancestor text at commit`, async () => {
+    const child = comment("t1_child", "Alex", "A later question", first.comment_fullname)
+    const deep = comment("t1_deep", "Sam", "A follow-up", child.comment_fullname)
+    const { api, answers, requests } = tracking([first, child, deep])
+    let queue: Item[] = [{ ...post(), id: postFullname, fields: { ...target, action: "track", postFullname } }]
+    const channel = adapter({ queue: () => queue })
+    const lists = { settings, sources: [] }
+    const staged = await channel.discover(api, lists)
+    const initial = staged.find(row => row.id === first.comment_fullname)!
+    queue = merge(queue, [structuredClone(initial)])
+    const root = queue.find(item => item.id === first.comment_fullname)!
+    root.body = "My saved draft"
+    let release!: () => void
+    const metrics = new Promise<void>(resolve => { release = resolve })
+    answers.smore_get_reddit_post_metrics = async () => { await metrics; return { post_fullname: postFullname, subreddit, readings: [] } }
+    const refresh = channel.discover(api, lists)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    assert.equal(requests("smore_get_reddit_post_comments").length, 2)
+    answers.smore_get_reddit_posting_context = replyContext({ ...first, body_untrusted: marker })
+    assert.match(String(await channel.validate(api, root, settings)), /removed or deleted/)
+    release()
+    for (const rows of [await refresh, channel.current(staged)]) {
+      assert.deepEqual(rows.map(row => row.id).sort(), [child.comment_fullname, deep.comment_fullname])
+      assert.ok(rows.every(row => row.fields.partialThread && row.context.includes(JSON.parse(row.fields.thread)[0].body)))
+      assert.ok(!JSON.stringify(rows).includes(first.body_untrusted))
+      assert.ok(!JSON.stringify(rows).includes(first.author_untrusted))
+    }
+    assert.ok(locked(root))
+    assert.equal(root.body, "My saved draft")
+  })
+
+  test(`a fetched ancestor marked ${marker} invalidates saved suggestions without losing the reply`, async () => {
+    const { api, answers, requests } = tracking([last])
+    const store = await ledger()
+    let queue: Item[] = []
+    const save = () => store.write("queue", queue)
+    const channel = adapter({ queue: () => queue, linked: save, redacted: save })
+    const lists = { settings, sources: [] }
+    queue = merge([], await channel.discover(api, lists))
+    const [item] = queue
+    item.body = "My words"
+    answers.smore_get_reddit_posting_context = (args: Args) => replyContext(args.parent_comment_fullname === mine.comment_fullname ? mine : first)
+    answers.smore_draft_reddit_reply = async () => {
+      const saved = JSON.stringify(await store.read("queue", []))
+      assert.ok(saved.includes(first.comment_fullname))
+      assert.ok(!saved.includes(first.body_untrusted))
+      return { draft_id: batchId, platform: "reddit", type: "reply", state: "queued", poll_after_s: 1 }
+    }
+    item.suggestion = (await suggest(api, channel, item, [])).pending
+    assert.ok(item.suggestion)
+    await save()
+    queue = await store.read("queue", [])
+    await channel.restore()
+    answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [{ ...first, body_untrusted: marker }] }
+    await channel.discover(api, lists)
+    const [saved] = await store.read("queue", [])
+    assert.ok(saved.fields.partialThread && !saved.suggestion && !locked(saved))
+    assert.equal(saved.body, "My words")
+    await assert.rejects(() => channel.draft(api, saved, []), /incomplete/)
+    assert.equal(requests("smore_draft_reddit_reply").length, 1)
+    assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  })
+
+  test(`a ${marker} grandparent in an older thread clears related targets, suggestions and approval notices`, async () => {
+    const child = comment("t1_child", "Alex", "A public question", first.comment_fullname)
+    const deep = comment("t1_deep", "Sam", "A follow-up", child.comment_fullname)
+    const sibling = comment("t1_sibling", "Kim", "Second question", first.comment_fullname)
+    const other = comment("t1_other", "Lee", "Independent question")
+    const { api } = tracking([first, child, deep, sibling, other])
+    const store = await ledger()
+    let queue: Item[] = []
+    const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+    queue = merge([], await channel.discover(api, { settings, sources: [] }))
+    const row = (id: string) => queue.find(r => r.id === id)!
+    for (const item of queue) {
+      const chain: { id?: string; from: string; body: string }[] = JSON.parse(item.fields.thread)
+      for (const m of chain) {
+        if (item.id === deep.comment_fullname && m.id === first.comment_fullname) {
+          m.from = "[deleted]"
+          m.body = marker
+        }
+        delete m.id
+      }
+      item.fields.thread = JSON.stringify(chain)
+    }
+    const intact = structuredClone(row(other.comment_fullname))
+    row(deep.comment_fullname).suggestion = { id: batchId, type: "reply", platform: "reddit", after: 1 }
+    for (const c of [child, sibling]) {
+      const item = row(c.comment_fullname)
+      item.state = "checking"
+      if (c === child) item.receiptId = batchId
+      item.body = "My locked words"
+      item.approval = { key: item.id, body: item.body, preview: `${item.context}\n\n${channel.preview(item)}` }
+    }
+    await store.write("queue", queue)
+    for (let i = 0; i < 2; i++) {
+      queue = await store.read("queue", [])
+      await channel.restore()
+      const saved = JSON.stringify(await store.read("queue", []))
+      assert.ok(!saved.includes(first.author_untrusted) && !saved.includes(first.body_untrusted))
+      assert.equal(row(first.comment_fullname).state, "skipped")
+      assert.equal(row(deep.comment_fullname).suggestion, undefined)
+      assert.deepEqual(row(other.comment_fullname), intact)
+      for (const c of [child, sibling]) {
+        const item = row(c.comment_fullname)
+        assert.ok(item.fields.partialThread && item.context.includes(c.body_untrusted))
+        assert.equal(item.state, "checking")
+        assert.equal(item.receiptId, c === child ? batchId : undefined)
+        assert.deepEqual(item.approval, { key: item.id, body: "My locked words", preview: channel.preview(item) })
+      }
+    }
+  })
+}
+
+for (const stage of ["context", "refresh", "save"]) {
+  test(`a removal during ancestor lookup stops a new draft before Ember: ${stage}`, async () => {
+    const { api, answers, requests } = tracking([last])
+    const lists = { settings, sources: [] }
+    const store = await ledger()
+    let queue: Item[] = [{ ...post(), id: postFullname, fields: { ...target, action: "track", postFullname } }]
+    const save = () => store.write("queue", queue)
+    const gone = { ...first, body_untrusted: "[removed]" }
+    async function remove() {
+      answers.smore_get_reddit_post_comments = { post_fullname: postFullname, comments: [gone] }
+      await channel.discover(api, lists)
+    }
+    const channel = adapter({ queue: () => queue, redacted: save, async linked() {
+      await save()
+      if (stage === "save") await remove()
+    } })
+    queue = merge(queue, await channel.discover(api, lists))
+    const item = queue.find(i => i.id === last.comment_fullname)!
+    item.body = "My saved text"
+    item.fields.draftKey = "reply:12345"
+    answers.smore_get_reddit_posting_context = async (args: Args) => {
+      if (args.parent_comment_fullname === mine.comment_fullname) return replyContext(mine)
+      if (stage === "refresh") await remove()
+      return replyContext(stage === "context" ? gone : first)
+    }
+    await assert.rejects(() => channel.draft(api, item, []), /removed or deleted|comment changed/)
+    queue = await store.read("queue", [])
+    await channel.restore()
+    const saved = queue.find(i => i.id === last.comment_fullname)!
+    assert.ok(saved.fields.partialThread && !saved.fields.draftKey && !locked(saved))
+    assert.equal(saved.body, "My saved text")
+    assert.ok(!JSON.stringify(queue).includes(first.body_untrusted))
+    assert.equal(requests("smore_draft_reddit_reply").length, 0)
+    assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+  })
+}
+
 test("removal scrubs the third-party preview while retaining an existing delivery lock and receipt binding", async () => {
   const { api, answers, requests } = tracking([first])
   let queue: Item[] = []
