@@ -243,7 +243,12 @@ export async function liveRules(api: Contract, item: Item): Promise<LiveRules> {
   const { connectionId, sender, subreddit } = item.fields
   const account = (await accounts(api)).find(a => a.connectionId === connectionId && same(a.sender, sender))
   if (!account) throw new ReviewError("Reconnect the Reddit account or select its current username.")
-  const [ctx, top] = await Promise.all([postingContext(api, item), api.call<Benchmarks>("smore_get_top_posts", { subreddit })])
+  const [ctx, benchmarks] = await Promise.all([
+    postingContext(api, item),
+    api.call<Benchmarks>("smore_get_top_posts", { subreddit }).then(top => ({ top }), error => ({ error })),
+  ])
+  if ("error" in benchmarks) throw benchmarks.error
+  const { top } = benchmarks
   if (!same(top.subreddit.name, subreddit)) throw new ReviewError("Check the subreddit and refresh its rules.")
   const caps = ctx.capabilities
   const author = ctx.thread && handle(ctx.thread.parent.author)

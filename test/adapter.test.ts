@@ -516,6 +516,47 @@ test("first discovery omits explicit markers and the live check refuses an unfla
   }
 })
 
+for (const order of ["rules first", "context first"]) {
+  for (const marker of ["[deleted]", "[removed]", "flag", "intact"]) {
+    test(`a failed rules lookup respects the live reply target: ${order}, ${marker}`, async () => {
+      const { api, answers, requests } = tracking([first])
+      const store = await ledger()
+      let queue: Item[] = []
+      const channel = adapter({ queue: () => queue, redacted: () => store.write("queue", queue) })
+      queue = merge([], await channel.discover(api, { settings, sources: [] }))
+      const [item] = queue
+      item.body = "My unsent reply"
+      await store.write("queue", queue)
+      const live = replyContext(first)
+      if (marker === "flag") live.thread.parent.removed = true
+      if (marker.startsWith("[")) live.thread.parent.body = marker
+      const offline = new Error("Rules unavailable")
+      const next = () => new Promise<void>(resolve => setImmediate(resolve))
+      answers.smore_get_reddit_posting_context = async () => {
+        if (order === "rules first") await next()
+        return live
+      }
+      answers.smore_get_top_posts = async () => {
+        if (order === "context first") await next()
+        throw offline
+      }
+      const guard = Guard(api, channel, async () => assert.fail("unexpected approval"), () => true)
+      const result = guard.send(item, settings, async () => assert.fail("unexpected preview"))
+      if (marker === "intact") await assert.rejects(result, offline)
+      else assert.match((await result)!, /removed or deleted/)
+      await next()
+      const [saved] = await store.read("queue", [])
+      assert.equal(saved.body, "My unsent reply")
+      assert.equal(locked(saved), marker !== "intact")
+      assert.equal(JSON.stringify(saved).includes(first.body_untrusted), marker === "intact")
+      assert.equal(JSON.stringify(saved).includes(first.author_untrusted), marker === "intact")
+      assert.equal(requests("smore_get_reddit_posting_context").length, 1)
+      assert.equal(requests("smore_get_top_posts").length, 1)
+      assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+    })
+  }
+}
+
 test("removal scrubs the third-party preview while retaining an existing delivery lock and receipt binding", async () => {
   const { api, answers, requests } = tracking([first])
   let queue: Item[] = []
@@ -540,6 +581,13 @@ test("removal scrubs the third-party preview while retaining an existing deliver
   assert.ok(!JSON.stringify(saved).includes(first.body_untrusted))
   answers.smore_get_reddit_outreach = batch("queued")
   assert.equal((await channel.receipt(api, saved)).state, "queued")
+  const row = { row_id: "prior", action: "reply", subreddit, post_fullname: postFullname,
+    parent_comment_fullname: saved.id, message: saved.body }
+  answers.smore_get_reddit_outreach = batch("sent", { ...row, parent_comment_fullname: last.comment_fullname }, "t1_out")
+  assert.equal((await channel.receipt(api, saved)).state, "checking")
+  answers.smore_get_reddit_outreach = batch("sent", row, "t1_out")
+  assert.equal((await channel.receipt(api, saved)).state, "sent")
+  assert.equal(learn([], { ...saved, state: "sent" }, settings), false)
   saved.body = "Other words"
   assert.equal((await channel.receipt(api, saved)).state, "checking")
   assert.equal(requests("smore_submit_reddit_outreach").length, 0)
