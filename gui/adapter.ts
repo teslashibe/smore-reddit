@@ -525,6 +525,7 @@ function couldContain(path: string[], distance: number, removed: string[]) {
 interface Evidence {
   parents?: Map<string, string>
   created?: Map<string, number>
+  page?: Map<string, Comment>
   live?: boolean
 }
 
@@ -538,6 +539,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
   const missing = new Set<string>()
   const children = new Map<string, Set<string>>()
   const markers: [string, number][] = JSON.parse(source?.fields.unresolvedRemovals || "[]")
+  const verifiedIds = new Set((source?.fields.verifiedComments ?? "").split(",").filter(id => commentId.test(id)))
   function link(parent: string, child: string) {
     if (!commentId.test(parent)) return
     if (!children.has(parent)) children.set(parent, new Set())
@@ -577,6 +579,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
       continue
     }
     connect(parents, child, parent)
+    if (markers.length && (evidence.live || evidence.page?.has(child))) verifiedIds.add(child)
   }
   const unresolved: [string, number][] = []
   for (const [child, distance] of markers) {
@@ -607,7 +610,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
     for (const item of rows) {
       const path = lineage(parents, item.id)
       for (let i = 1; i < path.length; i++) {
-        if (postId.test(path[i]) || !possible(path[i], child)) continue
+        if (postId.test(path[i]) || verifiedIds.has(path[i]) || !possible(path[i], child)) continue
         const branch = path.slice(i)
         if (branch.some((id, j) => marker[distance + j] === id) && fits(marker, distance, branch)) {
           missing.add(item.id)
@@ -630,6 +633,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
   }
   const ancestors = new Map<string, string[]>()
   for (const id of [...removed].sort()) {
+    verifiedIds.delete(id)
     missing.add(id)
     for (const child of descendants(new Set([id]))) {
       if (removed.has(child)) continue
@@ -638,7 +642,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
     }
   }
   const removedCreated = [...created].filter(([id]) => removed.has(id)).sort()
-  return { chains, missing: descendants(missing), ancestors, parents, unresolved, removedCreated }
+  return { chains, missing: descendants(missing), ancestors, parents, unresolved, removedCreated, verifiedIds }
 }
 
 function trimThread(post: TrackedPost, item: Source, chain: Message[], ancestors?: string[]) {
@@ -667,12 +671,10 @@ function currentComments(rows: Source[], hooks: RedditHooks) {
   return rows.filter(row => !omitted.has(row))
 }
 
-async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], options: Evidence & {
-  restore?: boolean; page?: Map<string, Comment>
-} = {}) {
+async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], options: Evidence & { restore?: boolean } = {}) {
   const { removed, source, replies } = savedRemovals(post, hooks.queue())
   for (const id of ids) removed.add(id)
-  const { chains, missing, ancestors, parents, unresolved, removedCreated } = threadLinks(replies, removed, source, options)
+  const { chains, missing, ancestors, parents, unresolved, removedCreated, verifiedIds } = threadLinks(replies, removed, source, options)
   const affected: Item[] = []
   for (const item of replies) {
     const f = item.fields
@@ -706,6 +708,8 @@ async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], opti
     if (removedCreated.length) f.removedCreated = JSON.stringify(removedCreated)
     if (unresolved.length) f.unresolvedRemovals = JSON.stringify(unresolved.sort())
     else delete f.unresolvedRemovals
+    if (unresolved.length && verifiedIds.size) f.verifiedComments = [...verifiedIds].sort().join(",")
+    else delete f.verifiedComments
     f.commentParents = JSON.stringify([...parents].map(([child, { id, distance }]) => [child, id, distance]).sort())
     delete f.removedParents
     updated = before !== JSON.stringify(f)
