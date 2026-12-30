@@ -1000,8 +1000,63 @@ for (const marker of ["[removed]", "[deleted]"]) {
     })
   }
 
+  for (const interruption of ["timeout", "contradiction", "terminal conflict", "removal", "refresh"]) {
+    test(`a queued ancestor interrupted by ${interruption} preserves verified links under ${marker}`, async () => {
+      const terminal = interruption === "terminal conflict"
+      const root = comment("t1_root", "Sam", "A different question", terminal ? "t1_earlier" : postFullname)
+      const parent = comment("t1_extra", "Jo", "Does it open early?", root.comment_fullname)
+      const probe = comment("t1_probe", "Alex", "Is it far?", parent.comment_fullname)
+      const removed = { ...root, body_untrusted: marker }
+      const store = await ledger()
+      const { api, answers, requests } = tracking([removed])
+      let queue = [trackedRow(), legacyReply(postFullname, gone, mine, last), legacyReply(root.parent_fullname, root),
+        legacyReply(parent.comment_fullname, probe)]
+      const row = (id: string) => queue.find(r => r.id === id)!
+      const reply = row(probe.comment_fullname)
+      delete reply.suggestion
+      reply.fields.draftKey = "reply:interrupted"
+      const save = () => store.write("queue", queue)
+      const channel = adapter({ queue: () => queue, linked: save, redacted: save })
+      await channel.restore()
+      let changedBeforeLookup = false
+      answers.smore_get_reddit_posting_context = async (args: Args) => {
+        if (args.parent_comment_fullname === parent.comment_fullname) return replyContext(parent)
+        assert.equal(args.parent_comment_fullname, root.comment_fullname)
+        changedBeforeLookup = !!reply.fields.partialThread || !reply.fields.draftKey
+        if (interruption === "timeout") throw new Error("Lookup timed out")
+        if (interruption === "contradiction") return replyContext({ ...root, parent_fullname: "t1_wrong" })
+        if (terminal) return replyContext({ ...root, parent_fullname: postFullname })
+        if (interruption === "refresh") await channel.discover(api, { settings, sources: [] })
+        return replyContext(interruption === "refresh" ? root : removed)
+      }
+      await assert.rejects(() => channel.draft(api, reply, []), interruption === "timeout" ? /timed out/ :
+        terminal || interruption === "contradiction" ? /incomplete/ : /removed or deleted|comment changed/)
+      assert.equal(changedBeforeLookup, false)
+      assert.deepEqual(requests("smore_get_reddit_posting_context").map(r => r.parent_comment_fullname),
+        [parent.comment_fullname, root.comment_fullname])
+      for (let i = 0; i < 2; i++) {
+        queue = await store.read("queue", [])
+        await channel.restore()
+        const f = row(postFullname).fields
+        assert.ok(JSON.parse(f.commentParents).some(([child, above]: string[]) =>
+          child === parent.comment_fullname && above === root.comment_fullname))
+        assert.ok(!f.commentParents.includes("t1_wrong"))
+        assert.equal(f.verifiedComments, parent.comment_fullname)
+        assert.equal(!!row(root.comment_fullname).fields.removed, ["removal", "refresh"].includes(interruption))
+        const saved = row(reply.id)
+        assert.equal(!!saved.fields.partialThread, !terminal)
+        assert.equal(saved.fields.draftKey, terminal ? "reply:interrupted" : undefined)
+        assert.ok(!locked(saved))
+        assert.equal(saved.body, reply.body)
+      }
+      assert.equal(requests("smore_draft_reddit_reply").length, 0)
+      assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+    })
+  }
+
   for (const reverse of [false, true]) {
-    for (const origin of ["lookup", "newer lookup", "page", "separate pages"]) {
+    for (const origin of ["lookup", "newer lookup", "page", "separate pages",
+      "queued root, legacy lookup", "queued root, fresh reply"]) {
       test(`an unresolved ${marker} leaves a live branch intact: ${origin}, reversed: ${reverse}`, async () => {
         const safe = comment("t1_safe", "Sam", "A different question", postFullname,
           origin === "newer lookup" ? "2026-12-20T15:40:00Z" : now)
@@ -1009,6 +1064,10 @@ for (const marker of ["[removed]", "[deleted]"]) {
         const probe = comment("t1_probe", "Alex", "Is it far?", extra.comment_fullname, "2026-12-20T15:50:00Z")
         const old = { ...legacyReply(postFullname, gone, mine, last), timestamp: Date.parse(last.created_at) }
         let queue = [trackedRow(), old]
+        const queuedRoot = origin.startsWith("queued root")
+        if (queuedRoot) {
+          queue.push({ ...legacyReply(postFullname, safe), timestamp: Date.parse(safe.created_at) })
+        }
         if (origin.endsWith("lookup")) {
           queue.push({ ...legacyReply(extra.comment_fullname, probe), timestamp: Date.parse(probe.created_at) })
         }
@@ -1037,6 +1096,8 @@ for (const marker of ["[removed]", "[deleted]"]) {
         await channel.restore()
         assert.equal(row(postFullname).fields.unresolvedRemovals, JSON.stringify([[mine.comment_fullname, 1]]))
         assert.ok(old.fields.partialThread && !old.suggestion)
+        if (origin === "queued root, fresh reply") await refresh(probe)
+        if (queuedRoot) assert.ok(!row(postFullname).fields.verifiedComments?.includes(safe.comment_fullname))
         if (origin === "page") await refresh(...(reverse ? [probe, extra, safe] : [safe, extra, probe]))
         if (origin === "separate pages") {
           await refresh(safe)
@@ -1055,6 +1116,11 @@ for (const marker of ["[removed]", "[deleted]"]) {
         reply.suggestion = (await suggest(api, channel, reply, [])).pending
         assert.ok(reply.suggestion)
         assert.equal(reply.fields.draftKey, "reply:independent")
+        if (queuedRoot) {
+          assert.deepEqual(requests("smore_get_reddit_posting_context").map(r => r.parent_comment_fullname),
+            [extra.comment_fullname, safe.comment_fullname])
+          assert.ok(row(postFullname).fields.verifiedComments.split(",").includes(safe.comment_fullname))
+        }
         delete reply.fields.draftKey
         assert.deepEqual(requests("smore_draft_reddit_reply").map(r => r.thread), [[
           { from: sender, title: tracked.title, body: tracked.body },
@@ -1129,6 +1195,8 @@ for (const marker of ["[removed]", "[deleted]"]) {
         c.comment_fullname === args.parent_comment_fullname)!)
       answers.smore_draft_reddit_reply = { draft_id: batchId, platform: "reddit", type: "reply", state: "queued" }
       await assert.rejects(() => channel.draft(api, reply, []), /removed or deleted|comment changed|incomplete/)
+      assert.deepEqual(requests("smore_get_reddit_posting_context").map(r => r.parent_comment_fullname),
+        [parent.comment_fullname, mine.comment_fullname])
       assert.equal(requests("smore_draft_reddit_reply").length, 0)
       assert.equal(requests("smore_submit_reddit_outreach").length, 0)
       assert.equal(row(postFullname).fields.removedComments, first.comment_fullname)

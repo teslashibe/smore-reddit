@@ -529,7 +529,7 @@ interface Evidence {
   live?: boolean
 }
 
-function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Item, evidence: Evidence = {}) {
+function threadGraph(rows: readonly Source[], removed: Set<string>, source: Item | undefined, evidence: Evidence) {
   const chains = new Map<Source, Message[]>()
   const parents: ParentLinks = new Map()
   const saved: [string, string, number?][] = JSON.parse(source?.fields.commentParents || source?.fields.removedParents || "[]")
@@ -573,9 +573,13 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
       }
     }
   }
+  let conflict = false
   for (const [child, parent] of evidence.parents ?? []) {
     if (!fits(lineage(parents, child), 1, lineage(parents, parent))) {
-      if (evidence.live) throw new ReviewError("The comment thread is incomplete.")
+      if (evidence.live) {
+        conflict = true
+        break
+      }
       continue
     }
     connect(parents, child, parent)
@@ -595,6 +599,12 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
       if (!unresolved.some(([node, count]) => node === id && count === steps)) unresolved.push([id, steps])
     }
   }
+  return { chains, parents, created, missing, children, link, unresolved, verifiedIds, removed, conflict }
+}
+
+function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Item, evidence: Evidence = {}) {
+  const { chains, parents, created, missing, children, link, unresolved, verifiedIds, conflict } =
+    threadGraph(rows, removed, source, evidence)
   const removedPaths = [...removed].map(id => lineage(parents, id))
   const latest = new Map<string, number>()
   if (unresolved.length || removed.size) {
@@ -642,7 +652,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
     }
   }
   const removedCreated = [...created].filter(([id]) => removed.has(id)).sort()
-  return { chains, missing: descendants(missing), ancestors, parents, unresolved, removedCreated, verifiedIds }
+  return { chains, missing: descendants(missing), ancestors, parents, unresolved, removedCreated, verifiedIds, conflict }
 }
 
 function trimThread(post: TrackedPost, item: Source, chain: Message[], ancestors?: string[]) {
@@ -674,7 +684,8 @@ function currentComments(rows: Source[], hooks: RedditHooks) {
 async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], options: Evidence & { restore?: boolean } = {}) {
   const { removed, source, replies } = savedRemovals(post, hooks.queue())
   for (const id of ids) removed.add(id)
-  const { chains, missing, ancestors, parents, unresolved, removedCreated, verifiedIds } = threadLinks(replies, removed, source, options)
+  const { chains, missing, ancestors, parents, unresolved, removedCreated, verifiedIds, conflict } =
+    threadLinks(replies, removed, source, options)
   const affected: Item[] = []
   for (const item of replies) {
     const f = item.fields
@@ -723,7 +734,7 @@ async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], opti
   }
   if (affected.length || (updated && (removed.size || unresolved.length))) await hooks.redacted?.(affected)
   else if (answered || (updated && replies.length)) await hooks.linked?.()
-  return { removed, replied }
+  return { removed, replied, conflict }
 }
 
 async function incoming(post: TrackedPost, comments: Comment[], known: Set<string>, hooks: RedditHooks) {
@@ -817,7 +828,15 @@ async function discover(api: Contract, lists: Lists, hooks: RedditHooks) {
   return currentComments(items, hooks).sort((a, b) => b.timestamp - a.timestamp)
 }
 
-async function replyThread(api: Contract, item: Item, hooks: RedditHooks, resolved: string[]) {
+function walkRemovals(post: TrackedPost, hooks: RedditHooks, parents: Map<string, string>) {
+  const { replies, removed, source } = savedRemovals(post, hooks.queue())
+  if (!parents.size) return removed
+  const graph = threadGraph(replies, removed, source, { parents, live: true })
+  if (graph.conflict) throw new ReviewError("The comment thread is incomplete.")
+  return graph.removed
+}
+
+async function replyThread(api: Contract, item: Item, hooks: RedditHooks, resolved: string[], parents: Map<string, string>) {
   const { connectionId, postFullname, sender, subreddit, ancestor } = item.fields
   if (item.fields.action !== "reply" || item.state !== "pending" || item.approval || !commentId.test(item.id)) {
     throw new ReviewError("Select an unanswered comment to request a draft.")
@@ -834,14 +853,16 @@ async function replyThread(api: Contract, item: Item, hooks: RedditHooks, resolv
   while (next !== postFullname) {
     if (!commentId.test(next) || seen.has(next) || comments.length >= 9) throw new ReviewError("The comment thread is incomplete.")
     resolved.push(next)
-    if (savedRemovals(post, hooks.queue()).removed.has(next)) throw new RemovedComment(next)
+    const removed = walkRemovals(post, hooks, parents)
+    const gone = resolved.find(id => removed.has(id))
+    if (gone) throw new RemovedComment(gone)
     seen.add(next)
     const { post: livePost, parent } = (await postingContext(api, item, next)).thread!
     const above = parent.parent_fullname
     if (!above || seen.has(above) || (above !== postFullname && !commentId.test(above))) {
       throw new ReviewError("The comment thread is incomplete.")
     }
-    await redact(post, hooks, [], { parents: new Map([[next, above]]), live: true })
+    parents.set(next, above)
     if (item.state !== "pending" || item.approval || item.fields.removed) throw new ReviewError("The comment changed. Review it again.")
     original = livePost
     comments.unshift({ id: next, from: parent.author, body: parent.body ?? "" })
@@ -861,12 +882,13 @@ async function replyThread(api: Contract, item: Item, hooks: RedditHooks, resolv
 }
 
 export function redditAdapter(hooks: RedditHooks): Adapter & { restore(): Promise<void>; current(rows: Source[]): Source[] } {
-  async function remember(item: Item, error: unknown) {
-    if (!(error instanceof RemovedComment)) return
+  async function remember(item: Item, error: unknown, parents = new Map<string, string>()) {
+    const removal = error instanceof RemovedComment ? error : undefined
+    if (!removal && !parents.size) return
     const post = hooks.tracked().find(p => p.postFullname === item.fields.postFullname && p.connectionId === item.fields.connectionId)
-    if (post) await redact(post, hooks, [error.id], {
-      parents: error.parent ? new Map([[error.id, error.parent]]) : undefined,
-    })
+    const live = parents.size > 0
+    if (removal?.parent) parents.set(removal.id, removal.parent)
+    if (post) await redact(post, hooks, removal ? [removal.id] : [], { parents, live })
   }
   return {
     async restore() {
@@ -919,14 +941,19 @@ export function redditAdapter(hooks: RedditHooks): Adapter & { restore(): Promis
     async draft(api, item, examples) {
       const before = JSON.stringify(item)
       const resolved: string[] = []
-      const { post, thread } = await replyThread(api, item, hooks, resolved).catch(async error => {
+      const parents = new Map<string, string>()
+      const { post, thread } = await replyThread(api, item, hooks, resolved, parents).catch(async error => {
         if (error instanceof RemovedComment && resolved.includes(error.id)) {
           const previous = item.fields.resolvedAncestors?.split(",")
           if (!resolved.every((id, i) => previous?.[i] === id)) item.fields.resolvedAncestors = resolved.join(",")
         }
-        await remember(item, error)
+        await remember(item, error, parents)
         throw error
       })
+      if (parents.size) {
+        const { conflict } = await redact(post, hooks, [], { parents, live: true })
+        if (conflict) throw new ReviewError("The comment thread is incomplete.")
+      }
       if (before !== JSON.stringify(item)) throw new ReviewError("The comment changed. Review it again.")
       const path = resolved.join(",")
       if (path && item.fields.resolvedAncestors !== path) {
@@ -934,6 +961,8 @@ export function redditAdapter(hooks: RedditHooks): Adapter & { restore(): Promis
         const linked = JSON.stringify(item)
         await hooks.linked?.()
         if (linked !== JSON.stringify(item)) throw new ReviewError("The comment changed. Review it again.")
+      }
+      if (resolved.length) {
         const { removed } = savedRemovals(post, hooks.queue())
         const id = resolved.find(id => removed.has(id))
         if (id) {
