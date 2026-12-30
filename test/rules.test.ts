@@ -248,7 +248,8 @@ function fixtureTools() {
       case "smore_get_reddit_post_insights": return { post_fullname: post, subreddit: name, connection_id: connection,
         readings: [{ read_at: when, ok: true, views: 101, shares: 2, connection_id: connection }] }
       case "smore_get_reddit_post_comments": return { post_fullname: post, comments: [
-        incoming, { ...incoming, author_untrusted: "cedar", comment_fullname: "t1_other", parent_fullname: controls.answered ? comment : post },
+        incoming, { ...incoming, author_untrusted: "cedar", comment_fullname: controls.answered ? "t1_answer" : "t1_other",
+          parent_fullname: controls.answered ? comment : post },
       ] }
       default: throw new Error(`Unexpected tool ${call.name}`)
     }
@@ -287,6 +288,7 @@ async function desktop() {
   const setup = await loadWindow()
   const data = fixtureTools()
   const saved = new Map<string, string>()
+  let writing: ((text: string) => Promise<void>) | undefined
   const events: unknown[] = []
   const commands: CommandSpec[] = []
   const prompts: string[] = []
@@ -311,7 +313,11 @@ async function desktop() {
     Workspace: {
       StatAsync: async (path: string) => ({ exists: saved.has(path) }),
       ReadFileAsync: async (path: string) => ({ text: saved.get(path) }),
-      WriteFileAsync: async (path: string, text: string) => { saved.set(path, text); return { ok: true } },
+      WriteFileAsync: async (path: string, text: string) => {
+        if (writing && path.endsWith("-queue.json")) await writing(text)
+        saved.set(path, text)
+        return { ok: true }
+      },
     },
     Secrets: { Available: () => true, GetAsync: async (key: string) => {
       assert.equal(key, "smore.oauth.smore-reddit")
@@ -371,6 +377,18 @@ async function desktop() {
     await settle()
   }
   return { ...data, view, press, saved, events, commands, dispose, cleared: () => cleared,
+    pauseNextWrite(containing: string) {
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      let snapshot = ""
+      writing = async text => {
+        if (!text.includes(containing)) return
+        snapshot = text
+        writing = undefined
+        await gate
+      }
+      return { snapshot: () => snapshot, release }
+    },
     field: (name: string) => view().fields.get(name)!,
     async switchTo(id: string) { session = id; route(); await settle() },
     async close() { (panel.onClose as () => void)(); await settle() } }
@@ -574,6 +592,54 @@ for (const stage of ["dictation", "review"]) {
       await press("Settings")
       assert.ok(view().text.includes("0 / 100 confirmed replies"))
       assert.equal(requests("smore_submit_reddit_outreach").length, 0)
+    }, timers)
+  })
+}
+
+for (const stage of ["preview", "approval", "dispatched"]) {
+  test(`another reply discovered during ${stage} takes effect before the queue write completes`, async () => {
+    const timers = new Set<Timer>()
+    await walkthrough(async app => {
+      const { press, field, view, requests } = app
+      await press("Choose a Reddit account", connection)
+      await press("Settings")
+      await press("Minutes between checks: Manual", "5")
+      await press("Threads")
+      await press("Track a post", `${name} ${post}`)
+      await press("Tick now")
+      await press("Reply")
+      const words = "  My own draft.\nKeep this line.  "
+      field("Your reply").SetText(words)
+      await press("Review reply")
+      const stale = view().buttons.get("Send reply")!
+      assert.ok(stale)
+      app.controls.unknown = true
+      if (stage === "dispatched") await press("Send reply")
+      const write = app.pauseNextWrite(stage === "approval" ? `"checking"` : "t1_answer")
+      if (stage === "approval") await press("Send reply")
+      app.controls.answered = true
+      const [timer] = timers
+      const refresh = timer.fire()
+      try {
+        await new Promise<void>(resolve => setImmediate(resolve))
+        assert.ok(write.snapshot())
+        assert.equal(requests("smore_get_reddit_post_comments").length, 2)
+        assert.ok(!view().buttons.has("Send reply"))
+        stale()
+      } finally { write.release() }
+      await refresh
+      for (let i = 0; i < 2; i++) {
+        await app.switchTo("two")
+        await app.switchTo("one")
+        await press("Threads")
+        await press("All")
+        await press("View reply")
+        assert.ok(view().text.includes(words))
+        assert.ok(view().text.includes(stage === "dispatched" ? "Delivery is uncertain" : "already replied"))
+        assert.ok(!view().buttons.has("Review reply"))
+        assert.equal(view().buttons.has("Check receipt"), stage === "dispatched")
+        assert.equal(requests("smore_submit_reddit_outreach").length, stage === "dispatched" ? 1 : 0)
+      }
     }, timers)
   })
 }
