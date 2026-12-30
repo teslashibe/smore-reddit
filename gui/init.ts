@@ -571,7 +571,9 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
     },
     answered(post, id) {
       const item = items.find(i => i.id === id && i.fields.postFullname === post)
-      if (!active() || !item || locked(item)) return
+      if (!active() || !item) return
+      approvals.cancel([item])
+      if (locked(item)) return
       item.fields.answered = "true"
       item.detail = "Your account has already replied to this comment."
       skip(item)
@@ -579,6 +581,7 @@ function accountSession(ctx: WindowContext, client: API, directory: string, key:
         review?.decide(false)
         if (voice.recording) voice.cancel()
       }
+      return true
     },
     async redacted(affected) {
       if (!active()) return

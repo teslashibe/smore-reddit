@@ -33,7 +33,7 @@ export interface RedditHooks {
   queue(): readonly Item[]
   metrics(result: PostMetrics): void
   posted(item: Item, postFullname: string): void
-  answered?(postFullname: string, parent: string): void
+  answered?(postFullname: string, parent: string): boolean | void
   redacted?(affected: readonly Item[]): Promise<void>
   linked?(): Promise<void>
   reviewed?(item: Item, live: LiveRules): void
@@ -506,24 +506,35 @@ function lineage(parents: ParentLinks, id: string) {
   return path
 }
 
+function fits(path: string[], offset: number, branch: string[]) {
+  if (postId.test(path.at(-1)!) && offset + branch.length > path.length) return false
+  if (postId.test(branch.at(-1)!) && offset + branch.length < path.length) return false
+  return branch.every((id, index) => {
+    const position = path.indexOf(id)
+    return position < 0 ? !path[offset + index] : position === offset + index
+  })
+}
+
 function couldContain(path: string[], distance: number, removed: string[]) {
   for (let offset = 1; offset < distance; offset++) {
-    if (postId.test(path.at(-1)!) && offset + removed.length > path.length) continue
-    if (postId.test(removed.at(-1)!) && offset + removed.length < path.length) continue
-    if (removed.every((id, index) => {
-      const position = path.indexOf(id)
-      return position < 0 ? !path[offset + index] : position === offset + index
-    })) return true
+    if (fits(path, offset, removed)) return true
   }
   return false
 }
 
-function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Item, page?: Map<string, string>) {
+interface Evidence {
+  parents?: Map<string, string>
+  created?: Map<string, number>
+  live?: boolean
+}
+
+function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Item, evidence: Evidence = {}) {
   const chains = new Map<Source, Message[]>()
   const parents: ParentLinks = new Map()
   const saved: [string, string, number?][] = JSON.parse(source?.fields.commentParents || source?.fields.removedParents || "[]")
   for (const [child, parent, distance] of saved) connect(parents, child, parent, distance)
-  for (const [child, parent] of page ?? []) connect(parents, child, parent)
+  const created = new Map<string, number>(JSON.parse(source?.fields.removedCreated || "[]"))
+  for (const [id, time] of evidence.created ?? []) if (Number.isFinite(time)) created.set(id, time)
   const missing = new Set<string>()
   const children = new Map<string, Set<string>>()
   const markers: [string, number][] = JSON.parse(source?.fields.unresolvedRemovals || "[]")
@@ -534,6 +545,7 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
   }
   for (const item of rows) {
     const f = item.fields
+    created.set(item.id, item.timestamp)
     const chain: Message[] = JSON.parse(f.thread || "[]")
     chains.set(item, chain)
     if (f.partialThread) missing.add(item.id)
@@ -548,6 +560,9 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
     for (const id of resolved) link(id, item.id)
     for (const id of f.removedAncestors?.split(",") ?? []) link(id, item.id)
     for (let i = 1; i < resolved.length; i++) connect(parents, resolved[i - 1], resolved[i])
+    if (resolved.length && resolved[0] === f.ancestor && !f.removed && !f.partialThread && !resolved.some(id => removed.has(id))) {
+      connect(parents, resolved.at(-1)!, f.postFullname)
+    }
     for (const [index, message] of chain.entries()) {
       if (message.id && message.id !== item.id) link(message.id, item.id)
       if (removedBody(message.body)) {
@@ -555,6 +570,13 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
         else markers.push([item.id, chain.length - 1 - index])
       }
     }
+  }
+  for (const [child, parent] of evidence.parents ?? []) {
+    if (!fits(lineage(parents, child), 1, lineage(parents, parent))) {
+      if (evidence.live) throw new ReviewError("The comment thread is incomplete.")
+      continue
+    }
+    connect(parents, child, parent)
   }
   const unresolved: [string, number][] = []
   for (const [child, distance] of markers) {
@@ -571,11 +593,34 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
     }
   }
   const removedPaths = [...removed].map(id => lineage(parents, id))
+  const latest = new Map<string, number>()
+  if (unresolved.length || removed.size) {
+    for (const item of rows) {
+      for (const id of lineage(parents, item.id)) {
+        if (id) latest.set(id, Math.min(item.timestamp, latest.get(id) ?? Infinity))
+      }
+    }
+  }
+  const possible = (id: string, child: string) => (created.get(id) ?? -Infinity) <= (latest.get(child) ?? Infinity)
+  for (const [child, distance] of unresolved) {
+    const marker = lineage(parents, child)
+    for (const item of rows) {
+      const path = lineage(parents, item.id)
+      for (let i = 1; i < path.length; i++) {
+        if (postId.test(path[i]) || !possible(path[i], child)) continue
+        const branch = path.slice(i)
+        if (branch.some((id, j) => marker[distance + j] === id) && fits(marker, distance, branch)) {
+          missing.add(item.id)
+          break
+        }
+      }
+    }
+  }
   for (const [child, parent] of parents) {
     link(parent.id, child)
     if (parent.distance === 1 || !removedPaths.length) continue
     const path = lineage(parents, child)
-    if (removedPaths.some(branch => couldContain(path, parent.distance, branch))) missing.add(child)
+    if (removedPaths.some(branch => possible(branch[0], child) && couldContain(path, parent.distance, branch))) missing.add(child)
   }
   function descendants(ids: Set<string>) {
     for (const id of ids) {
@@ -592,7 +637,8 @@ function threadLinks(rows: readonly Source[], removed: Set<string>, source?: Ite
       ancestors.get(child)!.push(id)
     }
   }
-  return { chains, missing: descendants(missing), ancestors, parents, unresolved }
+  const removedCreated = [...created].filter(([id]) => removed.has(id)).sort()
+  return { chains, missing: descendants(missing), ancestors, parents, unresolved, removedCreated }
 }
 
 function trimThread(post: TrackedPost, item: Source, chain: Message[], ancestors?: string[]) {
@@ -621,13 +667,12 @@ function currentComments(rows: Source[], hooks: RedditHooks) {
   return rows.filter(row => !omitted.has(row))
 }
 
-async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], options: {
-  restore?: boolean; parents?: Map<string, string>
+async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], options: Evidence & {
+  restore?: boolean; page?: Map<string, Comment>
 } = {}) {
   const { removed, source, replies } = savedRemovals(post, hooks.queue())
   for (const id of ids) removed.add(id)
-  if (!removed.size && !options.restore && !source) return removed
-  const { chains, missing, ancestors, parents, unresolved } = threadLinks(replies, removed, source, options.parents)
+  const { chains, missing, ancestors, parents, unresolved, removedCreated } = threadLinks(replies, removed, source, options)
   const affected: Item[] = []
   for (const item of replies) {
     const f = item.fields
@@ -658,38 +703,41 @@ async function redact(post: TrackedPost, hooks: RedditHooks, ids: string[], opti
     const f = source.fields
     const before = JSON.stringify(f)
     if (removed.size) f.removedComments = [...removed].sort().join(",")
+    if (removedCreated.length) f.removedCreated = JSON.stringify(removedCreated)
     if (unresolved.length) f.unresolvedRemovals = JSON.stringify(unresolved.sort())
     else delete f.unresolvedRemovals
     f.commentParents = JSON.stringify([...parents].map(([child, { id, distance }]) => [child, id, distance]).sort())
     delete f.removedParents
     updated = before !== JSON.stringify(f)
   }
+  const replied = new Set<string>()
+  let answered = false
+  for (const c of options.page?.values() ?? []) {
+    if (removed.has(c.comment_fullname) || !same(handle(c.author_untrusted), post.sender)) continue
+    replied.add(c.parent_fullname)
+    if (commentId.test(c.parent_fullname) && hooks.answered?.(post.postFullname, c.parent_fullname)) answered = true
+  }
   if (affected.length || (updated && (removed.size || unresolved.length))) await hooks.redacted?.(affected)
-  else if (updated && replies.length) await hooks.linked?.()
-  return removed
+  else if (answered || (updated && replies.length)) await hooks.linked?.()
+  return { removed, replied }
 }
 
 async function incoming(post: TrackedPost, comments: Comment[], known: Set<string>, hooks: RedditHooks) {
   const { postFullname, subreddit, sender, connectionId } = post
   const page = new Map<string, Comment>()
   const parents = new Map<string, string>()
-  const replied = new Set<string>()
+  const created = new Map<string, number>()
   const markers: string[] = []
   for (const c of comments) {
     if (c.post_fullname !== postFullname || !same(c.subreddit, subreddit) || !commentId.test(c.comment_fullname) ||
         !(c.parent_fullname === postFullname || commentId.test(c.parent_fullname))) continue
     parents.set(c.comment_fullname, c.parent_fullname)
+    created.set(c.comment_fullname, Date.parse(c.created_at))
     if (removedBody(c.body_untrusted)) markers.push(c.comment_fullname)
     else page.set(c.comment_fullname, c)
   }
-  const removed = await redact(post, hooks, markers, { parents })
+  const { removed, replied } = await redact(post, hooks, markers, { parents, created, page })
   for (const id of removed) page.delete(id)
-  for (const c of page.values()) {
-    if (same(handle(c.author_untrusted), sender)) {
-      replied.add(c.parent_fullname)
-      if (commentId.test(c.parent_fullname)) hooks.answered?.(postFullname, c.parent_fullname)
-    }
-  }
   const rows: Source[] = []
   for (const [id, c] of page) {
     const timestamp = Date.parse(c.created_at)
@@ -776,7 +824,7 @@ async function replyThread(api: Contract, item: Item, hooks: RedditHooks, resolv
   if (item.fields.removed || item.fields.partialThread) throw new ReviewError("The comment thread is incomplete.")
   const comments: Message[] = JSON.parse(item.fields.thread)
   for (const message of comments) if (message.id && removedBody(message.body)) throw new RemovedComment(message.id)
-  const seen = new Set([item.id])
+  const seen = new Set([item.id, ...comments.flatMap(m => m.id ? [m.id] : [])])
   let next = ancestor
   let original: Thing | undefined
   while (next !== postFullname) {
@@ -785,9 +833,15 @@ async function replyThread(api: Contract, item: Item, hooks: RedditHooks, resolv
     if (savedRemovals(post, hooks.queue()).removed.has(next)) throw new RemovedComment(next)
     seen.add(next)
     const { post: livePost, parent } = (await postingContext(api, item, next)).thread!
+    const above = parent.parent_fullname
+    if (!above || seen.has(above) || (above !== postFullname && !commentId.test(above))) {
+      throw new ReviewError("The comment thread is incomplete.")
+    }
+    await redact(post, hooks, [], { parents: new Map([[next, above]]), live: true })
+    if (item.state !== "pending" || item.approval || item.fields.removed) throw new ReviewError("The comment changed. Review it again.")
     original = livePost
     comments.unshift({ id: next, from: parent.author, body: parent.body ?? "" })
-    next = parent.parent_fullname ?? ""
+    next = above
   }
   if (!original && !post.title && !post.body) original = (await postingContext(api, item)).thread!.post
   const title = original?.title ?? post.title, body = original?.body ?? post.body
@@ -846,7 +900,7 @@ export function redditAdapter(hooks: RedditHooks): Adapter & { restore(): Promis
     },
     preview,
     async dispatch(api, item, key) {
-      if (!key || approvedKey(item) !== key || item.state !== "checking" || item.receiptId || item.fields.removed) {
+      if (!key || approvedKey(item) !== key || item.state !== "checking" || item.receiptId || item.fields.removed || item.fields.answered) {
         return uncertain(item.receiptId)
       }
       const batch = await api.call<Batch>("smore_submit_reddit_outreach", {
